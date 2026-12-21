@@ -11,6 +11,7 @@ use eframe::egui::{
     RichText, Shape, TextureHandle, TextureOptions, Vec2, ViewportCommand, WindowLevel,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
@@ -18,14 +19,15 @@ use std::time::Duration;
 const PALETTE_FADE: f64 = 0.6;
 const CONTROLS_IDLE: f32 = 2.0;
 const DEFAULT_SIZE: [f32; 2] = [440.0, 640.0];
+const OFFSET_STEP: i64 = 250;
 
 /// Saved between runs.
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Settings {
     pub always_on_top: bool,
-    /// Positive shows lyrics earlier.
-    pub offset_ms: i64,
+    /// Timing fix per song ("artist\u{1f}title" → ms); positive shows lyrics earlier.
+    pub offsets: HashMap<String, i64>,
     pub mini: bool,
     /// Full-window size to return to when leaving mini mode.
     pub full_size: [f32; 2],
@@ -35,7 +37,13 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { always_on_top: false, offset_ms: 0, mini: false, full_size: DEFAULT_SIZE, full_pos: None }
+        Self {
+            always_on_top: false,
+            offsets: HashMap::new(),
+            mini: false,
+            full_size: DEFAULT_SIZE,
+            full_pos: None,
+        }
     }
 }
 
@@ -180,6 +188,22 @@ impl LyricsApp {
         self.apply_level(ctx);
     }
 
+    /// Timing fix for the current song (0 if none).
+    fn offset(&self, now: Option<&NowPlaying>) -> i64 {
+        now.and_then(|n| self.settings.offsets.get(&offset_key(n)).copied()).unwrap_or(0)
+    }
+
+    fn nudge_offset(&mut self, now: Option<&NowPlaying>, delta: i64) {
+        let Some(n) = now else { return };
+        let key = offset_key(n);
+        let value = self.settings.offsets.get(&key).copied().unwrap_or(0) + delta;
+        if value == 0 {
+            self.settings.offsets.remove(&key);
+        } else {
+            self.settings.offsets.insert(key, value);
+        }
+    }
+
     fn apply_level(&self, ctx: &egui::Context) {
         let on_top = self.settings.mini || self.settings.always_on_top;
         let level = if on_top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal };
@@ -213,7 +237,7 @@ impl eframe::App for LyricsApp {
                 &p,
                 &snap.lyrics,
                 snap.now.as_ref(),
-                self.settings.offset_ms,
+                self.offset(snap.now.as_ref()),
                 self.cover_tex.as_ref(),
             );
             if let MiniAction::Expand = action {
@@ -293,7 +317,7 @@ impl LyricsApp {
                     ui,
                     &snap.lyrics,
                     snap.now.as_ref(),
-                    self.settings.offset_ms,
+                    self.offset(snap.now.as_ref()),
                     p,
                     &self.commands,
                 );
@@ -372,34 +396,37 @@ impl LyricsApp {
                                 .id(settings_id)
                                 .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
                                 .align(egui::RectAlign::TOP_END)
-                                .show(|ui| self.settings_menu(ui, p));
+                                .show(|ui| self.settings_menu(ui, p, snap.now.as_ref()));
                         });
                     });
             });
     }
 
-    fn settings_menu(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    fn settings_menu(&mut self, ui: &mut egui::Ui, p: &Palette, now: Option<&NowPlaying>) {
         ui.set_min_width(220.0);
         ui.add_space(4.0);
-        ui.label(RichText::new("Lyrics timing").color(p.ink));
-        ui.horizontal(|ui| {
-            if ui.button("−").on_hover_text("Show lyrics later").clicked() {
-                self.settings.offset_ms -= 250;
-            }
-            let secs = self.settings.offset_ms as f64 / 1000.0;
-            let text = match self.settings.offset_ms {
-                0 => "In sync".to_string(),
-                x if x > 0 => format!("{secs:.2}s earlier"),
-                _ => format!("{:.2}s later", -secs),
-            };
-            ui.add_sized([110.0, 20.0], Label::new(RichText::new(text).color(p.ink_soft)));
-            if ui.button("+").on_hover_text("Show lyrics earlier").clicked() {
-                self.settings.offset_ms += 250;
+        ui.label(RichText::new("Timing for this song").color(p.ink));
+        let offset = self.offset(now);
+        ui.add_enabled_ui(now.is_some(), |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("−").on_hover_text("Show lyrics later").clicked() {
+                    self.nudge_offset(now, -OFFSET_STEP);
+                }
+                let secs = offset as f64 / 1000.0;
+                let text = match offset {
+                    0 => "In sync".to_string(),
+                    x if x > 0 => format!("{secs:.2}s earlier"),
+                    _ => format!("{:.2}s later", -secs),
+                };
+                ui.add_sized([110.0, 20.0], Label::new(RichText::new(text).color(p.ink_soft)));
+                if ui.button("+").on_hover_text("Show lyrics earlier").clicked() {
+                    self.nudge_offset(now, OFFSET_STEP);
+                }
+            });
+            if offset != 0 && ui.small_button("Reset timing").clicked() {
+                self.nudge_offset(now, -offset);
             }
         });
-        if self.settings.offset_ms != 0 && ui.small_button("Reset timing").clicked() {
-            self.settings.offset_ms = 0;
-        }
         ui.separator();
         if ui.checkbox(&mut self.settings.always_on_top, "Keep on top").changed() {
             self.apply_level(ui.ctx());
@@ -492,6 +519,11 @@ fn paint_gradient(ui: &egui::Ui, p: &Palette) {
     mesh.add_triangle(0, 1, 2);
     mesh.add_triangle(1, 3, 2);
     ui.ctx().layer_painter(egui::LayerId::background()).add(Shape::mesh(mesh));
+}
+
+/// Key for per-song settings.
+fn offset_key(n: &NowPlaying) -> String {
+    format!("{}\u{1f}{}", n.artist, n.title)
 }
 
 fn fmt(d: Duration) -> String {
