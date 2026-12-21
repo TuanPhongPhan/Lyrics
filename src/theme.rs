@@ -16,8 +16,10 @@ pub struct Palette {
     pub bg_bottom: Color32,
     /// Current lyric line, titles.
     pub ink: Color32,
-    /// Lines still to come.
+    /// Lyric lines still to come (large bold text, so 3:1 is enough).
     pub ink_next: Color32,
+    /// Secondary small text: artist, help text, widget labels (4.5:1).
+    pub ink_soft: Color32,
     /// Lines already sung.
     pub ink_sung: Color32,
     /// Progress line, active icons, selection.
@@ -131,8 +133,9 @@ impl Palette {
             bg_top,
             bg_bottom,
             ink,
-            ink_next: dim_to(ink, bg_top, 0.30, 4.5),
-            ink_sung: dim_to(ink, bg_top, 0.58, 3.0),
+            ink_next: dim_to(ink, bg_top, 0.50, 3.0),
+            ink_soft: dim_to(ink, bg_top, 0.30, 4.5),
+            ink_sung: dim_to(ink, bg_top, 0.62, 3.0),
             accent,
         }
     }
@@ -144,6 +147,7 @@ impl Palette {
             bg_bottom: l(a.bg_bottom, b.bg_bottom),
             ink: l(a.ink, b.ink),
             ink_next: l(a.ink_next, b.ink_next),
+            ink_soft: l(a.ink_soft, b.ink_soft),
             ink_sung: l(a.ink_sung, b.ink_sung),
             accent: l(a.accent, b.accent),
         }
@@ -246,7 +250,7 @@ pub fn apply_visuals(ctx: &egui::Context, p: &Palette) {
 
     let w = &mut v.widgets;
     w.noninteractive.bg_stroke = Stroke::new(1.0, glass(22));
-    w.noninteractive.fg_stroke = Stroke::new(1.0, p.ink_next);
+    w.noninteractive.fg_stroke = Stroke::new(1.0, p.ink_soft);
     for (wv, a) in [(&mut w.inactive, 18u8), (&mut w.hovered, 34), (&mut w.active, 50), (&mut w.open, 34)] {
         wv.bg_fill = glass(a);
         wv.weak_bg_fill = glass(a);
@@ -254,7 +258,7 @@ pub fn apply_visuals(ctx: &egui::Context, p: &Palette) {
         wv.fg_stroke = Stroke::new(1.0, p.ink);
         wv.corner_radius = egui::CornerRadius::same(8);
     }
-    w.inactive.fg_stroke = Stroke::new(1.0, p.ink_next);
+    w.inactive.fg_stroke = Stroke::new(1.0, p.ink_soft);
     ctx.set_visuals(v);
 }
 
@@ -400,7 +404,9 @@ mod tests {
 
     fn check(p: &Palette) {
         assert!(contrast(p.ink, p.bg_top) >= 7.0, "ink {:?}", p);
-        assert!(contrast(p.ink_next, p.bg_top) >= 4.5, "next {:?}", p);
+        // Upcoming lyric lines are 22 pt bold: WCAG "large text", so 3:1.
+        assert!(contrast(p.ink_next, p.bg_top) >= 3.0, "next {:?}", p);
+        assert!(contrast(p.ink_soft, p.bg_top) >= 4.5, "soft {:?}", p);
         assert!(contrast(p.ink_sung, p.bg_top) >= 3.0, "sung {:?}", p);
         assert!(contrast(p.ink, p.bg_bottom) >= 7.0);
     }

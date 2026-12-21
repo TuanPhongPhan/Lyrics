@@ -63,7 +63,7 @@ pub fn show(
     if t < 1.0 {
         ctx.request_repaint();
     }
-    let first_color = lerp_color(p.ink_next, p.ink, t * (2.0 - t));
+    let first_color = lerp_color(p.ink_soft, p.ink, t * (2.0 - t));
 
     let inner = rect.shrink2(Vec2::new(16.0, 14.0));
     ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
@@ -79,7 +79,7 @@ pub fn show(
                         .truncate()
                         .selectable(false),
                 );
-                ui.add(Label::new(RichText::new(second).size(15.0).color(p.ink_next)).truncate().selectable(false));
+                ui.add(Label::new(RichText::new(second).size(15.0).color(p.ink_soft)).truncate().selectable(false));
             });
         });
     });

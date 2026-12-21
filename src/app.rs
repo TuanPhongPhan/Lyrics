@@ -392,7 +392,7 @@ impl LyricsApp {
                 x if x > 0 => format!("{secs:.2}s earlier"),
                 _ => format!("{:.2}s later", -secs),
             };
-            ui.add_sized([110.0, 20.0], Label::new(RichText::new(text).color(p.ink_next)));
+            ui.add_sized([110.0, 20.0], Label::new(RichText::new(text).color(p.ink_soft)));
             if ui.button("+").on_hover_text("Show lyrics earlier").clicked() {
                 self.settings.offset_ms += 250;
             }
@@ -441,7 +441,7 @@ fn header(ui: &mut egui::Ui, snap: &Snapshot, p: &Palette, cover: Option<&Textur
                 title_resp.on_hover_text(format!("Lyrics from LRCLIB: {m}"));
             }
             ui.horizontal(|ui| {
-                ui.add(Label::new(RichText::new(artist).size(14.0).color(p.ink_next)).truncate().selectable(false));
+                ui.add(Label::new(RichText::new(artist).size(14.0).color(p.ink_soft)).truncate().selectable(false));
                 if let Some(np) = &snap.now {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let total = np.duration.map(fmt).unwrap_or_else(|| "–:––".into());

@@ -14,8 +14,11 @@ use std::time::{Duration, Instant};
 const MANUAL_SCROLL_HOLD: Duration = Duration::from_secs(4);
 const SIDE: i8 = 22;
 /// Every synced line uses one size; only its brightness changes.
-const LINE_SIZE: f32 = 24.0;
-const LINE_GAP: f32 = 14.0;
+const LINE_SIZE: f32 = 22.0;
+/// Space between lyric lines; clearly bigger than the spacing inside a wrapped line.
+const LINE_GAP: f32 = 26.0;
+/// Row height for wrapped lines, as a multiple of the font size.
+const LINE_HEIGHT: f32 = 1.3;
 /// Seconds for a line to fade up to full brightness (or back down).
 const FADE: f32 = 0.3;
 const TOP_PAD: f32 = 16.0;
@@ -91,7 +94,7 @@ impl LyricsView {
                                     .color(p.ink_sung),
                             );
                             ui.add_space(10.0);
-                            ui.add(Label::new(RichText::new(text).size(17.0).color(p.ink)).wrap());
+                            ui.add(Label::new(RichText::new(text).size(17.0).line_height(Some(17.0 * 1.45)).color(p.ink)).wrap());
                             ui.add_space(40.0);
                         });
                     });
@@ -166,7 +169,10 @@ impl LyricsView {
                         let hovered = can_seek && ui.ctx().read_response(id).is_some_and(|r| r.hovered());
                         let color = if hovered { lerp_color(base, p.ink, 0.6) } else { base };
 
-                        let label = Label::new(RichText::new(text).font(FontId::new(LINE_SIZE, theme::bold_family())).color(color))
+                        let label = Label::new(RichText::new(text)
+                                .font(FontId::new(LINE_SIZE, theme::bold_family()))
+                                .line_height(Some(LINE_SIZE * LINE_HEIGHT))
+                                .color(color))
                             .wrap()
                             .selectable(false);
                         let rect = ui.add(label).rect;
@@ -253,7 +259,7 @@ fn message(ui: &mut egui::Ui, p: &Palette, heading: &str, body: &str) {
         );
         if !body.is_empty() {
             ui.add_space(6.0);
-            ui.add(Label::new(RichText::new(body).size(15.0).color(p.ink_next)).wrap().selectable(false));
+            ui.add(Label::new(RichText::new(body).size(15.0).color(p.ink_soft)).wrap().selectable(false));
         }
         ui.add_space(14.0);
     });
