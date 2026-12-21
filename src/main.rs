@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod corner;
 mod lrc;
 mod lrclib;
 mod lyrics_view;

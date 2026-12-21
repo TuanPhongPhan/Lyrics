@@ -29,11 +29,13 @@ pub struct Settings {
     pub mini: bool,
     /// Full-window size to return to when leaving mini mode.
     pub full_size: [f32; 2],
+    /// Full window's outer top-left position, to return to when leaving mini mode.
+    pub full_pos: Option<[f32; 2]>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { always_on_top: false, offset_ms: 0, mini: false, full_size: DEFAULT_SIZE }
+        Self { always_on_top: false, offset_ms: 0, mini: false, full_size: DEFAULT_SIZE, full_pos: None }
     }
 }
 
@@ -166,6 +168,15 @@ impl LyricsApp {
         let size = if mini { mini::SIZE } else { Vec2::from(self.settings.full_size) };
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
         ctx.send_viewport_cmd(ViewportCommand::Resizable(!mini));
+        // Picture-in-picture: mini goes to the bottom-right corner, full goes back to where it was.
+        let pos = if mini {
+            crate::corner::bottom_right(ctx, mini::SIZE)
+        } else {
+            self.settings.full_pos.map(egui::Pos2::from)
+        };
+        if let Some(pos) = pos {
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
+        }
         self.apply_level(ctx);
     }
 
@@ -209,11 +220,17 @@ impl eframe::App for LyricsApp {
                 self.set_mini(&ctx, false);
             }
         } else {
-            // Track the full window's size so leaving mini mode (or the next launch) restores it.
+            // Track the full window's size and position so leaving mini mode
+            // (or the next launch) puts it back.
             if self.applied_mini == Some(false) {
-                if let Some(r) = ctx.input(|i| i.viewport().inner_rect) {
+                let (inner, outer) = ctx.input(|i| (i.viewport().inner_rect, i.viewport().outer_rect));
+                if let Some(r) = inner {
+                    // Skip the frames where the window is still mini-sized.
                     if r.width() > mini::SIZE.x || r.height() > mini::SIZE.y {
                         self.settings.full_size = [r.width(), r.height()];
+                        if let Some(o) = outer {
+                            self.settings.full_pos = Some([o.min.x, o.min.y]);
+                        }
                     }
                 }
             }
