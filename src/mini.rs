@@ -11,12 +11,15 @@ use eframe::egui::{
     text::{LayoutJob, TextFormat, TextWrapping},
 };
 use std::sync::Arc;
+use std::time::Duration;
 
 pub const SIZE: Vec2 = Vec2::new(520.0, 96.0);
 /// Seconds for the slide-up when the current line changes.
 const SLIDE: f32 = 0.35;
 const COVER: f32 = 56.0;
 const GAP: f32 = 4.0;
+/// Seconds for a word to brighten once it's sung (matches the full view).
+const WORD_FADE: f32 = 0.15;
 
 /// State for the slide-up transition (kept in egui's temp memory).
 #[derive(Clone)]
@@ -58,7 +61,8 @@ pub fn show(
         action = MiniAction::Expand;
     }
 
-    let (index, first, second) = lines(lyrics, now, offset_ms);
+    let Shown { index, top, second } = shown(lyrics, now, offset_ms);
+    let first = top.plain_text();
 
     // Text area: right of the cover, leaving room for the expand button.
     let inner = rect.shrink2(Vec2::new(16.0, 14.0));
@@ -76,7 +80,8 @@ pub fn show(
 
     // Lay out: the current line always shows in full; the preview only if there's room.
     let painter = ui.painter_at(area);
-    let (current, wrapped) = fit_current(&painter, &first, width);
+    let (current, wrapped) = fit_current(&painter, |size| top.job(size, p), width);
+    let colored = top.is_colored();
     let next = (!wrapped && !second.is_empty()).then(|| preview(&painter, &second, width));
     let block_h = current.size().y + next.as_ref().map_or(0.0, |g| GAP + g.size().y);
     let top = area.center().y - block_h / 2.0;
@@ -113,14 +118,19 @@ pub fn show(
     if t < 1.0 {
         if let Some(prev) = &anim.prev_current {
             // Outgoing line moves up and fades away.
-            let (old, _) = fit_current(&painter, prev, width);
+            let (old, _) = fit_current(&painter, |size| plain_job(prev, size), width);
             let y = top - dy * e;
             painter.galley_with_override_text_color(egui::pos2(area.left(), y), old, p.ink.gamma_multiply(1.0 - e));
         }
     }
     // New current line rises from where the preview was, brightening as it goes.
     let y = top + dy * (1.0 - e);
-    painter.galley_with_override_text_color(egui::pos2(area.left(), y), current, lerp_color(p.ink_soft, p.ink, e));
+    if colored {
+        // Word-timed line or gap dots: keep their own per-part colours.
+        painter.galley(egui::pos2(area.left(), y), current, p.ink);
+    } else {
+        painter.galley_with_override_text_color(egui::pos2(area.left(), y), current, lerp_color(p.ink_soft, p.ink, e));
+    }
     if let Some(next) = next {
         let y = next_y + dy * 0.5 * (1.0 - e);
         painter.galley_with_override_text_color(egui::pos2(area.left(), y), next, p.ink_soft.gamma_multiply(e));
@@ -146,49 +156,138 @@ pub fn show(
     action
 }
 
-/// Two lines of text to show (current and next lyric, or a status), plus the
-/// current line's index when there is one.
-fn lines(lyrics: &Lyrics, now: Option<&NowPlaying>, offset_ms: i64) -> (Option<usize>, String, String) {
+/// What the top line of the strip shows.
+enum Top {
+    Text(String),
+    /// Current line with word timings, at this position.
+    Words(lrc::Line, Duration),
+    /// Instrumental break, this far through.
+    Dots(f32),
+}
+
+impl Top {
+    fn plain_text(&self) -> String {
+        match self {
+            Top::Text(t) => t.clone(),
+            Top::Words(line, _) => line.text.clone(),
+            Top::Dots(_) => "● ● ●".into(),
+        }
+    }
+
+    fn is_colored(&self) -> bool {
+        !matches!(self, Top::Text(_))
+    }
+
+    /// Layout at `size`; word lines and dots carry their own colours.
+    fn job(&self, size: f32, p: &Palette) -> LayoutJob {
+        let font = FontId::new(size, theme::bold_family());
+        match self {
+            Top::Text(t) => plain_job(t, size),
+            Top::Words(line, pos) => {
+                let mut job = LayoutJob::default();
+                for w in &line.words {
+                    let sung = if *pos < w.start {
+                        0.0
+                    } else {
+                        (pos.saturating_sub(w.start).as_secs_f32() / WORD_FADE).clamp(0.0, 1.0)
+                    };
+                    job.append(&w.text, 0.0, TextFormat::simple(font.clone(), lerp_color(p.ink_soft, p.ink, sung)));
+                }
+                job
+            }
+            Top::Dots(progress) => {
+                let mut job = LayoutJob::default();
+                for k in 0..3 {
+                    let fill = (progress * 3.0 - k as f32).clamp(0.0, 1.0);
+                    let sep = if k == 0 { "" } else { "  " };
+                    job.append(sep, 0.0, TextFormat::simple(font.clone(), Color32::TRANSPARENT));
+                    job.append("●", 0.0, TextFormat::simple(font.clone(), lerp_color(p.ink_sung, p.ink, fill)));
+                }
+                job
+            }
+        }
+    }
+}
+
+fn plain_job(text: &str, size: f32) -> LayoutJob {
+    LayoutJob::single_section(
+        text.to_owned(),
+        TextFormat::simple(FontId::new(size, theme::bold_family()), Color32::WHITE),
+    )
+}
+
+struct Shown {
+    /// Current row, when lyrics are synced.
+    index: Option<usize>,
+    top: Top,
+    second: String,
+}
+
+/// What to show: the current row and the next lyric line, or a status.
+fn shown(lyrics: &Lyrics, now: Option<&NowPlaying>, offset_ms: i64) -> Shown {
+    let status = |top: String, second: &str| Shown { index: None, top: Top::Text(top), second: second.into() };
     let Some(np) = now else {
-        return (None, "Play something".into(), "Lyrics show up here.".into());
+        return status("Play something".into(), "Lyrics show up here.");
     };
     let track = || format!("{} by {}", np.title, np.artist);
     match lyrics {
-        Lyrics::Synced(l) => {
-            let i = lrc::current_index(l, shift(np.position_now(), offset_ms));
-            let text = |i: usize| l.get(i).map(|x| if x.text.is_empty() { "♪".to_string() } else { x.text.clone() });
-            match i {
-                Some(i) => (Some(i), text(i).unwrap_or_default(), text(i + 1).unwrap_or_default()),
-                None => (None, np.title.clone(), text(0).unwrap_or_default()),
+        Lyrics::Synced(lines) => {
+            let pos = shift(np.position_now(), offset_ms);
+            let rows = lrc::rows(lines);
+            let current = lrc::current_row(&rows, pos);
+            // Next row that is a lyric line.
+            let next_line = |from: usize| {
+                rows[from..]
+                    .iter()
+                    .find_map(|(_, r)| match r {
+                        lrc::Row::Line(i) => Some(lines[*i].text.clone()),
+                        lrc::Row::Gap { .. } => None,
+                    })
+                    .unwrap_or_default()
+            };
+            match current {
+                Some(r) => {
+                    let top = match rows[r].1 {
+                        lrc::Row::Line(i) if !lines[i].words.is_empty() => Top::Words(lines[i].clone(), pos),
+                        lrc::Row::Line(i) => Top::Text(lines[i].text.clone()),
+                        lrc::Row::Gap { start, end } => Top::Dots(lrc::gap_progress(start, end, pos)),
+                    };
+                    Shown { index: Some(r), top, second: next_line(r + 1) }
+                }
+                None => Shown { index: None, top: Top::Text(np.title.clone()), second: next_line(0) },
             }
         }
-        Lyrics::Plain(_) => (None, np.title.clone(), "Untimed lyrics: open the full window to read them.".into()),
-        Lyrics::Loading => (None, np.title.clone(), "Finding lyrics…".into()),
-        Lyrics::Instrumental => (None, np.title.clone(), "No words in this one.".into()),
-        Lyrics::NotFound => (None, track(), "LRCLIB has no lyrics for this song.".into()),
-        Lyrics::Error(_) => (None, track(), "Can't reach LRCLIB. Trying again soon.".into()),
-        Lyrics::Idle => (None, track(), String::new()),
+        Lyrics::Plain(_) => status(np.title.clone(), "Untimed lyrics: open the full window to read them."),
+        Lyrics::Loading => status(np.title.clone(), "Finding lyrics…"),
+        Lyrics::Instrumental => status(np.title.clone(), "No words in this one."),
+        Lyrics::NotFound => status(track(), "LRCLIB has no lyrics for this song."),
+        Lyrics::Error(_) => status(track(), "Can't reach LRCLIB. Trying again soon."),
+        Lyrics::Idle => status(track(), ""),
     }
 }
 
 /// Lay out the current line so it is never cut off: shrink it on one row,
 /// then wrap onto two rows, then (rarely) three small rows.
 /// Returns the galley and whether it wrapped.
-fn fit_current(painter: &Painter, text: &str, width: f32) -> (Arc<Galley>, bool) {
-    let bold = |size: f32| FontId::new(size, theme::bold_family());
+fn fit_current(painter: &Painter, job: impl Fn(f32) -> LayoutJob, width: f32) -> (Arc<Galley>, bool) {
+    let layout = |size: f32, wrap: f32| {
+        let mut j = job(size);
+        j.wrap.max_width = wrap;
+        painter.layout_job(j)
+    };
     for size in [21.0, 20.0, 19.0, 18.0, 17.0, 16.0] {
-        let g = painter.layout_no_wrap(text.to_owned(), bold(size), Color32::WHITE);
+        let g = layout(size, f32::INFINITY);
         if g.size().x <= width {
             return (g, false);
         }
     }
     for size in [17.0, 16.0, 15.0, 14.0] {
-        let g = painter.layout(text.to_owned(), bold(size), Color32::WHITE, width);
+        let g = layout(size, width);
         if g.rows.len() <= 2 {
             return (g, true);
         }
     }
-    (painter.layout(text.to_owned(), bold(13.0), Color32::WHITE, width), true)
+    (layout(13.0, width), true)
 }
 
 /// The next-line preview: one row, ending in "…" if it's too long.

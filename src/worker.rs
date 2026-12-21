@@ -228,6 +228,14 @@ pub fn to_lyrics(r: Record) -> Lyrics {
     if r.instrumental {
         return Lyrics::Instrumental;
     }
+    // Word-by-word timings, when LRCLIB has them.
+    if r.has_word_sync {
+        if let Some(lines) = r.lyricsfile.as_deref().and_then(lrc::parse_lyricsfile) {
+            if !lines.is_empty() {
+                return Lyrics::Synced(lines);
+            }
+        }
+    }
     if let Some(synced) = r.synced_lyrics.as_deref() {
         let lines = lrc::parse(synced);
         if !lines.is_empty() {

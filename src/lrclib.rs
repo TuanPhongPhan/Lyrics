@@ -20,6 +20,11 @@ pub struct Record {
     pub instrumental: bool,
     pub plain_lyrics: Option<String>,
     pub synced_lyrics: Option<String>,
+    /// True when `lyricsfile` has word-level timings.
+    #[serde(default)]
+    pub has_word_sync: bool,
+    #[serde(default)]
+    pub lyricsfile: Option<String>,
 }
 
 pub struct Client {
@@ -267,6 +272,8 @@ mod tests {
             instrumental: false,
             plain_lyrics: Some("x".into()),
             synced_lyrics: synced.then(|| "[00:01.00]x".into()),
+            has_word_sync: false,
+            lyricsfile: None,
         }
     }
 
