@@ -416,7 +416,7 @@ fn header(ui: &mut egui::Ui, snap: &Snapshot, p: &Palette, cover: Option<&Textur
         let size = Vec2::splat(56.0);
         match cover {
             Some(tex) => {
-                ui.add(egui::Image::from_texture(tex).fit_to_exact_size(size).corner_radius(8));
+                ui.add(mini::cover_image(tex, size.x));
             }
             None => {
                 let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
