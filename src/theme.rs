@@ -317,7 +317,8 @@ pub fn install_fonts(ctx: &egui::Context) {
     let body = add("segoe", &["segoeui.ttf"]);
     let semi = add("segoe-semibold", &["seguisb.ttf", "segoeuib.ttf"]);
     let bold = add("segoe-bold", &["segoeuib.ttf", "seguisb.ttf"]);
-    let title = add("bahnschrift", &["bahnschrift.ttf"]);
+    // Song title: Segoe UI Black, falling back to Bold.
+    let title = add("segoe-black", &["seguibl.ttf", "segoeuib.ttf"]);
     let icons = add("fluent-icons", &["SegoeIcons.ttf", "segmdl2.ttf"]);
     let symbols = add("segoe-symbol", &["seguisym.ttf"]);
 

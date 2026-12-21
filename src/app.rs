@@ -433,7 +433,7 @@ fn header(ui: &mut egui::Ui, snap: &Snapshot, p: &Palette, cover: Option<&Textur
                 None => ("Nothing playing", ""),
             };
             let title_resp = ui.add(
-                Label::new(RichText::new(title).font(FontId::new(21.0, theme::title_family())).color(p.ink))
+                Label::new(RichText::new(title).font(FontId::new(20.0, theme::title_family())).color(p.ink))
                     .truncate()
                     .selectable(false),
             );
@@ -446,7 +446,7 @@ fn header(ui: &mut egui::Ui, snap: &Snapshot, p: &Palette, cover: Option<&Textur
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let total = np.duration.map(fmt).unwrap_or_else(|| "–:––".into());
                         let text = format!("{} / {total}", fmt(np.position_now()));
-                        ui.label(RichText::new(text).font(FontId::new(13.0, theme::title_family())).color(p.ink_sung));
+                        ui.label(RichText::new(text).size(12.5).color(p.ink_sung));
                     });
                 }
             });

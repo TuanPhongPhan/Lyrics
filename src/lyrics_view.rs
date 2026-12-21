@@ -253,7 +253,7 @@ fn message(ui: &mut egui::Ui, p: &Palette, heading: &str, body: &str) {
     padded(ui, |ui| {
         ui.set_max_width(380.0);
         ui.add(
-            Label::new(RichText::new(heading).font(FontId::new(24.0, theme::title_family())).color(p.ink))
+            Label::new(RichText::new(heading).font(FontId::new(22.0, theme::bold_family())).color(p.ink))
                 .wrap()
                 .selectable(false),
         );
