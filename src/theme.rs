@@ -264,6 +264,7 @@ pub fn apply_visuals(ctx: &egui::Context, p: &Palette) {
 
 pub const TITLE: &str = "title";
 pub const STRONG: &str = "strong";
+pub const BOLD: &str = "bold";
 pub const ICONS: &str = "icons";
 
 pub fn title_family() -> FontFamily {
@@ -271,6 +272,9 @@ pub fn title_family() -> FontFamily {
 }
 pub fn strong_family() -> FontFamily {
     FontFamily::Name(STRONG.into())
+}
+pub fn bold_family() -> FontFamily {
+    FontFamily::Name(BOLD.into())
 }
 pub fn icon_family() -> FontFamily {
     FontFamily::Name(ICONS.into())
@@ -308,6 +312,7 @@ pub fn install_fonts(ctx: &egui::Context) {
     };
     let body = add("segoe", &["segoeui.ttf"]);
     let semi = add("segoe-semibold", &["seguisb.ttf", "segoeuib.ttf"]);
+    let bold = add("segoe-bold", &["segoeuib.ttf", "seguisb.ttf"]);
     let title = add("bahnschrift", &["bahnschrift.ttf"]);
     let icons = add("fluent-icons", &["SegoeIcons.ttf", "segmdl2.ttf"]);
     let symbols = add("segoe-symbol", &["seguisym.ttf"]);
@@ -322,6 +327,7 @@ pub fn install_fonts(ctx: &egui::Context) {
     defs.families.insert(FontFamily::Proportional, chain(None));
     defs.families.insert(title_family(), chain(title));
     defs.families.insert(strong_family(), chain(semi));
+    defs.families.insert(bold_family(), chain(bold));
     defs.families.insert(icon_family(), chain(icons));
     ctx.set_fonts(defs);
 }
@@ -379,7 +385,7 @@ impl ScriptFonts {
                 Script::Thai => ("leelawadee", &["LeelawUI.ttf"]),
             };
             let Some(bytes) = files.iter().find_map(|f| read_font(f)) else { continue };
-            let families = [FontFamily::Proportional, title_family(), strong_family()]
+            let families = [FontFamily::Proportional, title_family(), strong_family(), bold_family()]
                 .into_iter()
                 .map(|family| InsertFontFamily { family, priority: FontPriority::Lowest })
                 .collect();

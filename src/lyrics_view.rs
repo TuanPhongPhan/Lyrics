@@ -13,8 +13,11 @@ use std::time::{Duration, Instant};
 
 const MANUAL_SCROLL_HOLD: Duration = Duration::from_secs(4);
 const SIDE: i8 = 22;
-const SIZE_REST: f32 = 19.0;
-const SIZE_CURRENT: f32 = 26.0;
+/// Every synced line uses one size; only its brightness changes.
+const LINE_SIZE: f32 = 24.0;
+const LINE_GAP: f32 = 14.0;
+/// Seconds for a line to fade up to full brightness (or back down).
+const FADE: f32 = 0.3;
 const TOP_PAD: f32 = 16.0;
 /// How far below centre the reading position target extends, as a share of the view height.
 const READING_SHIFT: f32 = 0.3;
@@ -148,21 +151,14 @@ impl LyricsView {
                     ui.add_space(TOP_PAD);
                     for (i, line) in lines.iter().enumerate() {
                         let is_current = Some(i) == current;
-                        // Current line grows in; the previous one shrinks back.
-                        let grow = ui.ctx().animate_value_with_time(
-                            ui.id().with(("grow", i)),
+                        // The current line fades up; the previous one fades back down.
+                        let lit = ui.ctx().animate_value_with_time(
+                            ui.id().with(("lit", i)),
                             if is_current { 1.0 } else { 0.0 },
-                            0.18,
+                            FADE,
                         );
-                        let size = SIZE_REST + (SIZE_CURRENT - SIZE_REST) * grow;
-                        let family = if is_current { theme::strong_family() } else { egui::FontFamily::Proportional };
-                        let base = if is_current {
-                            p.ink
-                        } else if current.is_some_and(|c| i < c) {
-                            p.ink_sung
-                        } else {
-                            p.ink_next
-                        };
+                        let rest = if current.is_some_and(|c| i < c) { p.ink_sung } else { p.ink_next };
+                        let base = lerp_color(rest, p.ink, lit);
                         let text = if line.text.is_empty() { "♪" } else { line.text.as_str() };
 
                         // Hover state from last frame, so the tint is known before drawing.
@@ -170,7 +166,7 @@ impl LyricsView {
                         let hovered = can_seek && ui.ctx().read_response(id).is_some_and(|r| r.hovered());
                         let color = if hovered { lerp_color(base, p.ink, 0.6) } else { base };
 
-                        let label = Label::new(RichText::new(text).font(FontId::new(size, family)).color(color))
+                        let label = Label::new(RichText::new(text).font(FontId::new(LINE_SIZE, theme::bold_family())).color(color))
                             .wrap()
                             .selectable(false);
                         let rect = ui.add(label).rect;
@@ -185,7 +181,7 @@ impl LyricsView {
                                 self.recenter = true;
                             }
                         }
-                        ui.add_space(8.0);
+                        ui.add_space(LINE_GAP);
 
                         if is_current && follow && self.recenter {
                             self.recenter = false;
@@ -196,7 +192,7 @@ impl LyricsView {
                             ui.scroll_to_rect_animation(
                                 target,
                                 Some(Align::Center),
-                                ScrollAnimation::new(900.0, egui::Rangef::new(0.25, 0.55)),
+                                ScrollAnimation::new(900.0, egui::Rangef::new(0.35, 0.45)),
                             );
                         }
                     }
