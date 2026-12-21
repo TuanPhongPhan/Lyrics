@@ -4,9 +4,12 @@
 
 use std::time::{Duration, Instant, SystemTime};
 use windows::Media::Control::{
+    GlobalSystemMediaTransportControlsSession as Session,
     GlobalSystemMediaTransportControlsSessionManager as SessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 };
+use windows::Storage::Streams::{DataReader, IInputStream};
+use windows::core::Interface;
 
 #[derive(Debug, Clone)]
 pub struct NowPlaying {
@@ -18,6 +21,8 @@ pub struct NowPlaying {
     pub position: Duration,
     pub sampled_at: Instant,
     pub playing: bool,
+    /// The player accepts seek requests from Windows.
+    pub can_seek: bool,
 }
 
 impl NowPlaying {
@@ -52,7 +57,7 @@ impl Media {
     }
 
     pub fn current(&self) -> Option<NowPlaying> {
-        let session = self.manager.GetCurrentSession().ok()?;
+        let session = self.session()?;
         let props = session.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
 
         let title = props.Title().ok()?.to_string_lossy();
@@ -62,10 +67,15 @@ impl Media {
         let artist = props.Artist().map(|s| s.to_string_lossy()).unwrap_or_default();
         let album = props.AlbumTitle().map(|s| s.to_string_lossy()).unwrap_or_default();
 
-        let playing = session
-            .GetPlaybackInfo()
-            .and_then(|i| i.PlaybackStatus())
-            .map(|s| s == Status::Playing)
+        let info = session.GetPlaybackInfo().ok();
+        let playing = info
+            .as_ref()
+            .and_then(|i| i.PlaybackStatus().ok())
+            .is_some_and(|s| s == Status::Playing);
+        let can_seek = info
+            .as_ref()
+            .and_then(|i| i.Controls().ok())
+            .and_then(|c| c.IsPlaybackPositionEnabled().ok())
             .unwrap_or(false);
 
         let mut duration = None;
@@ -105,7 +115,57 @@ impl Media {
             position,
             sampled_at: Instant::now(),
             playing,
+            can_seek,
         })
+    }
+
+    fn session(&self) -> Option<Session> {
+        self.manager.GetCurrentSession().ok()
+    }
+
+    /// Encoded cover image (usually JPEG or PNG) of the current track, if the player gives one.
+    pub fn thumbnail(&self) -> Option<Vec<u8>> {
+        let props = self.session()?.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
+        let stream = props.Thumbnail().ok()?.OpenReadAsync().ok()?.join().ok()?;
+        let size = u32::try_from(stream.Size().ok()?).ok().filter(|&n| n > 0 && n < 20_000_000)?;
+        let reader = DataReader::CreateDataReader(&stream.cast::<IInputStream>().ok()?).ok()?;
+        let loaded = reader.LoadAsync(size).ok()?.join().ok()?;
+        let mut buf = vec![0u8; loaded as usize];
+        reader.ReadBytes(&mut buf).ok()?;
+        Some(buf)
+    }
+
+    /// Ask the player to jump to `pos` (measured from the start of the track).
+    pub fn seek(&self, pos: Duration) -> bool {
+        let Some(session) = self.session() else { return false };
+        let start = session
+            .GetTimelineProperties()
+            .and_then(|t| t.StartTime())
+            .map(|t| t.duration)
+            .unwrap_or(0);
+        let target = start + (pos.as_nanos() / 100) as i64;
+        session
+            .TryChangePlaybackPositionAsync(target)
+            .and_then(|op| op.join())
+            .unwrap_or(false)
+    }
+
+    pub fn play_pause(&self) {
+        if let Some(s) = self.session() {
+            let _ = s.TryTogglePlayPauseAsync().and_then(|op| op.join());
+        }
+    }
+
+    pub fn next(&self) {
+        if let Some(s) = self.session() {
+            let _ = s.TrySkipNextAsync().and_then(|op| op.join());
+        }
+    }
+
+    pub fn previous(&self) {
+        if let Some(s) = self.session() {
+            let _ = s.TrySkipPreviousAsync().and_then(|op| op.join());
+        }
     }
 }
 

@@ -1,0 +1,277 @@
+//! Full-mode lyrics: the scrolling synced list, plain lyrics, and the empty states.
+
+use crate::lrc;
+use crate::media::NowPlaying;
+use crate::theme::{self, Palette, lerp_color};
+use crate::worker::{Command, Lyrics};
+use eframe::egui::{
+    self, Align, Color32, CursorIcon, FontId, Label, Margin, RichText, Sense,
+    scroll_area::ScrollBarVisibility, style::ScrollAnimation,
+};
+use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
+
+const MANUAL_SCROLL_HOLD: Duration = Duration::from_secs(4);
+const SIDE: i8 = 22;
+const SIZE_REST: f32 = 19.0;
+const SIZE_CURRENT: f32 = 26.0;
+
+#[derive(Default)]
+pub struct LyricsView {
+    last_line: Option<usize>,
+    manual_scroll_at: Option<Instant>,
+    /// Scroll to the current line on the next frame.
+    recenter: bool,
+}
+
+/// What the user asked for from inside the view.
+pub enum ViewAction {
+    None,
+    OpenSearch,
+}
+
+impl LyricsView {
+    /// Forget scroll state, e.g. on a track change or new lyrics.
+    pub fn reset(&mut self) {
+        *self = Self { recenter: true, ..Default::default() };
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        lyrics: &Lyrics,
+        now: Option<&NowPlaying>,
+        offset_ms: i64,
+        p: &Palette,
+        commands: &Sender<Command>,
+    ) -> ViewAction {
+        let mut action = ViewAction::None;
+        match lyrics {
+            Lyrics::Idle => message(
+                ui,
+                p,
+                "Play something",
+                "Lyrics show up here for whatever's playing in Spotify, your browser or any media app.",
+            ),
+            Lyrics::Loading => {
+                let title = now.map(|n| n.title.as_str()).unwrap_or("this song");
+                message(ui, p, &format!("Finding lyrics for {title}…"), "");
+            }
+            Lyrics::Instrumental => message(ui, p, "No words in this one.", "Enjoy the music."),
+            Lyrics::NotFound => {
+                message(ui, p, "LRCLIB has no lyrics for this song.", "Search for it by hand to pick the right match.");
+                padded(ui, |ui| {
+                    if ui.button(RichText::new("Search by hand").size(15.0)).clicked() {
+                        action = ViewAction::OpenSearch;
+                    }
+                });
+            }
+            Lyrics::Error(e) => {
+                message(ui, p, "Can't reach LRCLIB.", "Trying again in 15 seconds.");
+                padded(ui, |ui| {
+                    ui.label(RichText::new(e).size(12.0).color(p.ink_sung));
+                });
+            }
+            Lyrics::Plain(text) => {
+                egui::ScrollArea::vertical()
+                    .auto_shrink(false)
+                    .scroll_bar_visibility(ScrollBarVisibility::VisibleWhenNeeded)
+                    .show(ui, |ui| {
+                        padded(ui, |ui| {
+                            ui.add_space(14.0);
+                            ui.label(
+                                RichText::new("These lyrics aren't timed, so they won't scroll along.")
+                                    .size(13.0)
+                                    .color(p.ink_sung),
+                            );
+                            ui.add_space(10.0);
+                            ui.add(Label::new(RichText::new(text).size(17.0).color(p.ink)).wrap());
+                            ui.add_space(40.0);
+                        });
+                    });
+            }
+            Lyrics::Synced(lines) => {
+                let pos = now.map(|n| n.position_now()).unwrap_or_default();
+                let current = lrc::current_index(lines, shift(pos, offset_ms));
+                let can_seek = now.is_some_and(|n| n.can_seek);
+                self.synced(ui, lines, current, can_seek, offset_ms, p, commands);
+            }
+        }
+        action
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn synced(
+        &mut self,
+        ui: &mut egui::Ui,
+        lines: &[lrc::Line],
+        current: Option<usize>,
+        can_seek: bool,
+        offset_ms: i64,
+        p: &Palette,
+        commands: &Sender<Command>,
+    ) {
+        // Pause auto-follow for a moment when the user scrolls by hand.
+        let scrolled = ui.input(|i| i.smooth_scroll_delta.y != 0.0);
+        if scrolled && ui.rect_contains_pointer(ui.max_rect()) {
+            self.manual_scroll_at = Some(Instant::now());
+        }
+        if let Some(t) = self.manual_scroll_at {
+            if t.elapsed() > MANUAL_SCROLL_HOLD {
+                self.manual_scroll_at = None;
+                self.recenter = true;
+            } else {
+                ui.ctx().request_repaint_after(MANUAL_SCROLL_HOLD - t.elapsed());
+            }
+        }
+        if current != self.last_line {
+            self.recenter = true;
+            self.last_line = current;
+        }
+        let follow = self.manual_scroll_at.is_none();
+
+        let pad = (ui.available_height() * 0.4).max(40.0);
+        let width = ui.available_width() - 2.0 * SIDE as f32;
+        let area = ui.max_rect();
+        egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                padded(ui, |ui| {
+                    ui.set_max_width(width);
+                    ui.add_space(pad);
+                    for (i, line) in lines.iter().enumerate() {
+                        let is_current = Some(i) == current;
+                        // Current line grows in; the previous one shrinks back.
+                        let grow = ui.ctx().animate_value_with_time(
+                            ui.id().with(("grow", i)),
+                            if is_current { 1.0 } else { 0.0 },
+                            0.18,
+                        );
+                        let size = SIZE_REST + (SIZE_CURRENT - SIZE_REST) * grow;
+                        let family = if is_current { theme::strong_family() } else { egui::FontFamily::Proportional };
+                        let base = if is_current {
+                            p.ink
+                        } else if current.is_some_and(|c| i < c) {
+                            p.ink_sung
+                        } else {
+                            p.ink_next
+                        };
+                        let text = if line.text.is_empty() { "♪" } else { line.text.as_str() };
+
+                        // Hover state from last frame, so the tint is known before drawing.
+                        let id = ui.id().with(("line", i));
+                        let hovered = can_seek && ui.ctx().read_response(id).is_some_and(|r| r.hovered());
+                        let color = if hovered { lerp_color(base, p.ink, 0.6) } else { base };
+
+                        let label = Label::new(RichText::new(text).font(FontId::new(size, family)).color(color))
+                            .wrap()
+                            .selectable(false);
+                        let rect = ui.add(label).rect;
+                        let sense = if can_seek { Sense::click() } else { Sense::hover() };
+                        let mut resp = ui.interact(rect, id, sense);
+                        if can_seek {
+                            resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                            if resp.clicked() {
+                                let target = shift_back(line.time, offset_ms);
+                                let _ = commands.send(Command::Seek(target));
+                                self.manual_scroll_at = None;
+                                self.recenter = true;
+                            }
+                        }
+                        ui.add_space(8.0);
+
+                        if is_current && follow && self.recenter {
+                            self.recenter = false;
+                            resp.scroll_to_me_animation(
+                                Some(Align::Center),
+                                ScrollAnimation::new(900.0, egui::Rangef::new(0.25, 0.55)),
+                            );
+                        }
+                    }
+                    ui.add_space(pad);
+                });
+            });
+        fade_edges(ui, area, p);
+    }
+}
+
+/// Soften where lines scroll under the header and off the bottom.
+fn fade_edges(ui: &egui::Ui, area: egui::Rect, p: &Palette) {
+    const H: f32 = 36.0;
+    let screen = ui.ctx().content_rect();
+    // Background colour at a given y, matching the window gradient.
+    let bg_at = |y: f32| {
+        let t = ((y - screen.top()) / screen.height().max(1.0)).clamp(0.0, 1.0);
+        lerp_color(p.bg_top, p.bg_bottom, t)
+    };
+    let clear = |c: Color32| Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 0);
+    let band = |top: f32, solid_at_top: bool| {
+        let rect = egui::Rect::from_x_y_ranges(area.x_range(), top..=top + H);
+        let (a, b) = (bg_at(rect.top()), bg_at(rect.bottom()));
+        let (ca, cb) = if solid_at_top { (a, clear(b)) } else { (clear(a), b) };
+        let mut mesh = egui::Mesh::default();
+        mesh.colored_vertex(rect.left_top(), ca);
+        mesh.colored_vertex(rect.right_top(), ca);
+        mesh.colored_vertex(rect.left_bottom(), cb);
+        mesh.colored_vertex(rect.right_bottom(), cb);
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(1, 3, 2);
+        ui.painter().add(egui::Shape::mesh(mesh));
+    };
+    band(area.top(), true);
+    band(area.bottom() - H, false);
+}
+
+/// Left-aligned block with the window's side margins.
+fn padded<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::NONE
+        .inner_margin(Margin { left: SIDE, right: SIDE, top: 0, bottom: 0 })
+        .show(ui, add)
+        .inner
+}
+
+/// Heading plus one line of help, placed a third of the way down.
+fn message(ui: &mut egui::Ui, p: &Palette, heading: &str, body: &str) {
+    ui.add_space((ui.available_height() * 0.3).max(16.0));
+    padded(ui, |ui| {
+        ui.set_max_width(380.0);
+        ui.add(
+            Label::new(RichText::new(heading).font(FontId::new(24.0, theme::title_family())).color(p.ink))
+                .wrap()
+                .selectable(false),
+        );
+        if !body.is_empty() {
+            ui.add_space(6.0);
+            ui.add(Label::new(RichText::new(body).size(15.0).color(p.ink_next)).wrap().selectable(false));
+        }
+        ui.add_space(14.0);
+    });
+}
+
+/// Apply the user's timing offset (positive = lyrics earlier).
+pub fn shift(pos: Duration, offset_ms: i64) -> Duration {
+    if offset_ms >= 0 {
+        pos + Duration::from_millis(offset_ms as u64)
+    } else {
+        pos.saturating_sub(Duration::from_millis((-offset_ms) as u64))
+    }
+}
+
+/// Inverse of `shift`: the player position at which a lyric time is reached.
+fn shift_back(time: Duration, offset_ms: i64) -> Duration {
+    shift(time, -offset_ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shift_round_trips() {
+        let t = Duration::from_millis(10_000);
+        for off in [-750, 0, 500] {
+            assert_eq!(shift(shift_back(t, off), off), t);
+        }
+    }
+}

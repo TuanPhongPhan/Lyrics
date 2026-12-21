@@ -4,8 +4,11 @@
 mod app;
 mod lrc;
 mod lrclib;
+mod lyrics_view;
 mod media;
+mod mini;
 mod search;
+mod theme;
 mod worker;
 
 use std::sync::{Arc, Mutex};
@@ -14,8 +17,11 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Lyrics")
+            .with_app_id("lyrics")
             .with_inner_size([440.0, 640.0])
-            .with_min_inner_size([280.0, 240.0]),
+            .with_min_inner_size([280.0, 80.0])
+            // Needed for mini mode's rounded corners; can't be switched on later.
+            .with_transparent(true),
         ..Default::default()
     };
 
@@ -23,10 +29,11 @@ fn main() -> eframe::Result {
         "Lyrics",
         options,
         Box::new(|cc| {
-            cc.egui_ctx.set_visuals(eframe::egui::Visuals::dark());
+            theme::install_fonts(&cc.egui_ctx);
+            cc.egui_ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
             let state = Arc::new(Mutex::new(worker::Shared::default()));
-            worker::spawn(state.clone(), cc.egui_ctx.clone());
-            Ok(Box::new(app::LyricsApp::new(state)))
+            let commands = worker::spawn(state.clone(), cc.egui_ctx.clone());
+            Ok(Box::new(app::LyricsApp::new(cc, state, commands)))
         }),
     )
 }

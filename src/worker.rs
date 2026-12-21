@@ -3,9 +3,21 @@
 use crate::lrc::{self, Line};
 use crate::lrclib::{Client, Record};
 use crate::media::{Media, NowPlaying};
+use crate::theme::Palette;
+use eframe::egui::ColorImage;
 use std::collections::HashMap;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// Requests from the window to the player.
+#[derive(Debug, Clone, Copy)]
+pub enum Command {
+    Seek(Duration),
+    PlayPause,
+    Next,
+    Previous,
+}
 
 #[derive(Debug, Clone, Default)]
 pub enum Lyrics {
@@ -33,21 +45,32 @@ pub struct Shared {
     /// Lyrics per track. Also written by the UI when the user picks a search result,
     /// so a manual choice sticks when the same track plays again.
     pub cache: HashMap<TrackKey, Found>,
+    /// Cover art of the current track, and the palette taken from it.
+    pub cover: Option<Arc<ColorImage>>,
+    pub palette: Palette,
+    /// Bumped whenever `cover` changes, so the UI knows to reload its texture.
+    pub cover_version: u64,
 }
 
 pub type State = Arc<Mutex<Shared>>;
 
 const POLL: Duration = Duration::from_millis(500);
 const ERROR_RETRY: Duration = Duration::from_secs(15);
+/// Players often publish the cover a moment after the title; keep trying this many polls.
+const COVER_TRIES: u8 = 8;
+/// After a seek, trust our own position for this long while the player catches up.
+const SEEK_HOLD: Duration = Duration::from_millis(1500);
 
-pub fn spawn(state: State, ctx: eframe::egui::Context) {
+pub fn spawn(state: State, ctx: eframe::egui::Context) -> Sender<Command> {
+    let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
         .name("lyrics-worker".into())
-        .spawn(move || run(state, ctx))
+        .spawn(move || run(state, ctx, rx))
         .expect("spawn worker thread");
+    tx
 }
 
-fn run(state: State, ctx: eframe::egui::Context) {
+fn run(state: State, ctx: eframe::egui::Context, commands: Receiver<Command>) {
     // SAFETY: initialise WinRT for this thread before using any WinRT API.
     unsafe {
         let _ = windows::Win32::System::WinRT::RoInitialize(
@@ -70,10 +93,23 @@ fn run(state: State, ctx: eframe::egui::Context) {
     let client = Client::new();
     let mut current_key: Option<(String, String)> = None;
     let mut last_error: Option<Instant> = None;
+    let mut cover_tries: u8 = 0;
+    let mut seek_hold: Option<(Duration, Instant)> = None;
 
     loop {
-        let now = media.current();
+        let mut now = media.current();
         let key = now.as_ref().map(NowPlaying::key);
+
+        // Right after a seek the player may still report the old position.
+        if let (Some(np), Some((pos, at))) = (now.as_mut(), seek_hold) {
+            let expected = pos + at.elapsed();
+            if at.elapsed() < SEEK_HOLD && np.position_now().abs_diff(expected) > Duration::from_millis(1200) {
+                np.position = expected;
+                np.sampled_at = Instant::now();
+            } else if at.elapsed() >= SEEK_HOLD {
+                seek_hold = None;
+            }
+        }
 
         let retry_error = matches!(state.lock().unwrap().lyrics, Lyrics::Error(_))
             && last_error.is_some_and(|t| t.elapsed() > ERROR_RETRY);
@@ -86,8 +122,29 @@ fn run(state: State, ctx: eframe::egui::Context) {
                 s.lyrics = if now.is_some() { Lyrics::Loading } else { Lyrics::Idle };
                 s.matched = None;
             }
+            if key != current_key {
+                s.cover = None;
+                s.palette = Palette::dusk();
+                s.cover_version += 1;
+                cover_tries = if now.is_some() { COVER_TRIES } else { 0 };
+                seek_hold = None;
+            }
         }
         ctx.request_repaint();
+
+        // Cover first: it's local and quick, so colours change before lyrics arrive.
+        if cover_tries > 0 {
+            cover_tries -= 1;
+            if let Some((image, palette)) = media.thumbnail().and_then(|b| decode_cover(&b)) {
+                cover_tries = 0;
+                let mut s = state.lock().unwrap();
+                s.cover = Some(Arc::new(image));
+                s.palette = palette;
+                s.cover_version += 1;
+                drop(s);
+                ctx.request_repaint();
+            }
+        }
 
         if changed {
             current_key = key.clone();
@@ -120,8 +177,39 @@ fn run(state: State, ctx: eframe::egui::Context) {
             }
         }
 
-        std::thread::sleep(POLL);
+        // Wait for the next poll, but react to button clicks straight away.
+        match commands.recv_timeout(POLL) {
+            Ok(cmd) => {
+                for cmd in std::iter::once(cmd).chain(commands.try_iter()) {
+                    match cmd {
+                        Command::Seek(pos) => {
+                            if media.seek(pos) {
+                                seek_hold = Some((pos, Instant::now()));
+                                if let Some(np) = state.lock().unwrap().now.as_mut() {
+                                    np.position = pos;
+                                    np.sampled_at = Instant::now();
+                                }
+                                ctx.request_repaint();
+                            }
+                        }
+                        Command::PlayPause => media.play_pause(),
+                        Command::Next => media.next(),
+                        Command::Previous => media.previous(),
+                    }
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return, // window closed
+        }
     }
+}
+
+fn decode_cover(bytes: &[u8]) -> Option<(ColorImage, Palette)> {
+    let img = image::load_from_memory(bytes).ok()?.thumbnail(256, 256).to_rgba8();
+    let size = [img.width() as usize, img.height() as usize];
+    let image = ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+    let palette = Palette::from_pixels(size[0], size[1], &image.pixels);
+    Some((image, palette))
 }
 
 fn fetch(client: &Client, np: &NowPlaying) -> Found {
