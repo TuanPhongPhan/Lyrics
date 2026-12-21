@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod autostart;
 mod corner;
 mod lrc;
 mod lrclib;
@@ -14,11 +15,20 @@ mod worker;
 
 use std::sync::{Arc, Mutex};
 
+/// Window and taskbar icon (the .exe icon itself is embedded by build.rs).
+fn app_icon() -> eframe::egui::IconData {
+    let img = image::load_from_memory(include_bytes!("../assets/icon.png"))
+        .expect("bundled icon decodes")
+        .to_rgba8();
+    eframe::egui::IconData { width: img.width(), height: img.height(), rgba: img.into_raw() }
+}
+
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Lyrics")
             .with_app_id("lyrics")
+            .with_icon(app_icon())
             .with_inner_size([440.0, 640.0])
             .with_min_inner_size([280.0, 80.0])
             // Needed for mini mode's rounded corners; can't be switched on later.

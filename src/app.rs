@@ -78,6 +78,8 @@ pub struct LyricsApp {
     fonts: ScriptFonts,
     fonts_checked: Option<(TrackKey, usize)>,
     last_track: Option<TrackKey>,
+    /// Whether "Start with Windows" is on (read from the registry).
+    autostart: bool,
 }
 
 impl LyricsApp {
@@ -104,6 +106,7 @@ impl LyricsApp {
             fonts: ScriptFonts::default(),
             fonts_checked: None,
             last_track: None,
+            autostart: crate::autostart::is_enabled(),
         }
     }
 
@@ -430,6 +433,15 @@ impl LyricsApp {
         ui.separator();
         if ui.checkbox(&mut self.settings.always_on_top, "Keep on top").changed() {
             self.apply_level(ui.ctx());
+        }
+        let mut autostart = self.autostart;
+        if ui
+            .checkbox(&mut autostart, "Start with Windows")
+            .on_hover_text("Open Lyrics automatically when you sign in")
+            .changed()
+        {
+            let _ = crate::autostart::set(autostart);
+            self.autostart = crate::autostart::is_enabled();
         }
         if ui.button("Switch to mini mode").clicked() {
             Popup::close_id(ui.ctx(), egui::Id::new("settings-popup"));
