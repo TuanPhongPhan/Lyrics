@@ -53,20 +53,32 @@ impl Client {
         }
 
         let clean = clean_title(title);
-        let mut queries: Vec<Vec<(&str, String)>> = Vec::new();
         if !artist.is_empty() {
-            queries.push(vec![("track_name", clean.clone()), ("artist_name", artist.to_string())]);
-        }
-        // Browser/YouTube titles often look like "Artist - Song"; a free-text query handles that.
-        queries.push(vec![("q", format!("{artist} {clean}").trim().to_string())]);
-
-        for q in queries {
-            let results = self.search(&q)?;
-            if let Some(best) = pick_best(results, duration_secs) {
+            let q = [("track_name", clean.clone()), ("artist_name", artist.to_string())];
+            if let Some(best) = pick_best(self.search(&q)?, duration_secs) {
                 return Ok(Some(best));
             }
         }
-        Ok(None)
+
+        // Browser/YouTube titles often look like "Artist - Song", with the channel
+        // (e.g. a dance studio) as the "artist". Use the artist from the title instead.
+        if let Some((split_artist, song)) = split_artist_title(title) {
+            let q = [("track_name", song.clone()), ("artist_name", split_artist.clone())];
+            let results = self.search(&q)?;
+            // Videos are often longer or shorter than the song (intros, outros), so if
+            // nothing matches the length, still take the best match by name.
+            let best = pick_best(results.clone(), duration_secs).or_else(|| pick_best(results, None));
+            if let Some(best) = best {
+                return Ok(Some(best));
+            }
+            let q = [("q", format!("{split_artist} {song}"))];
+            if let Some(best) = pick_best(self.search(&q)?, duration_secs) {
+                return Ok(Some(best));
+            }
+        }
+
+        let q = [("q", format!("{artist} {clean}").trim().to_string())];
+        Ok(pick_best(self.search(&q)?, duration_secs))
     }
 
     fn get(
@@ -163,6 +175,18 @@ fn pick_best(results: Vec<Record>, duration_secs: Option<f64>) -> Option<Record>
         })
 }
 
+/// Split a video-style title like `Ariana Grande - we can't be friends (Official Video)`
+/// into `("Ariana Grande", "we can't be friends")`. `None` if there's no separator.
+pub fn split_artist_title(title: &str) -> Option<(String, String)> {
+    let (artist, song) = [" - ", " – ", " — ", " | "]
+        .iter()
+        .find_map(|sep| title.split_once(sep))?;
+    let trim = |s: &str| s.trim().trim_matches(['"', '“', '”', '\'']).trim().to_string();
+    let artist = trim(&clean_title(artist));
+    let song = trim(&clean_title(song));
+    (!artist.is_empty() && !song.is_empty()).then_some((artist, song))
+}
+
 /// Remove common noise from titles: "(Official Video)", "- Remastered 2011", "[Lyrics]", "feat. X".
 pub fn clean_title(title: &str) -> String {
     let mut s = title.to_string();
@@ -218,6 +242,19 @@ mod tests {
         assert_eq!(clean_title("Song feat. Bob"), "Song");
         assert_eq!(clean_title("Song (Interlude)"), "Song (Interlude)");
         assert_eq!(clean_title("Plain"), "Plain");
+    }
+
+    #[test]
+    fn splits_video_titles() {
+        let s = split_artist_title;
+        assert_eq!(
+            s("Ariana Grande - we can't be friends (Official Video)"),
+            Some(("Ariana Grande".into(), "we can't be friends".into()))
+        );
+        assert_eq!(s("Olivia Rodrigo – \"vampire\" [Lyrics]"), Some(("Olivia Rodrigo".into(), "vampire".into())));
+        assert_eq!(s("Drake ft. Rihanna - Too Good"), Some(("Drake".into(), "Too Good".into())));
+        assert_eq!(s("happier"), None);
+        assert_eq!(s(" - song"), None);
     }
 
     fn rec(duration: f64, synced: bool) -> Record {
