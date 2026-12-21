@@ -1,6 +1,7 @@
 //! egui window that renders the lyrics.
 
 use crate::lrc;
+use crate::search::SearchPanel;
 use crate::worker::{Lyrics, State};
 use eframe::egui::{self, Align, Color32, RichText};
 use std::time::{Duration, Instant};
@@ -17,6 +18,7 @@ pub struct LyricsApp {
     last_line: Option<usize>,
     last_track: Option<(String, String)>,
     manual_scroll_at: Option<Instant>,
+    search: SearchPanel,
 }
 
 impl LyricsApp {
@@ -28,6 +30,7 @@ impl LyricsApp {
             last_line: None,
             last_track: None,
             manual_scroll_at: None,
+            search: SearchPanel::new(),
         }
     }
 }
@@ -79,6 +82,19 @@ impl eframe::App for LyricsApp {
             ui.add_space(6.0);
         });
 
+        // ---- manual search ----
+        if self.search.open {
+            egui::Panel::top("search").show(ui, |ui| {
+                ui.add_space(4.0);
+                if self.search.show(ui, &self.state, now.as_ref()) {
+                    // New lyrics for the same track: re-centre on the current line.
+                    self.last_line = None;
+                    self.manual_scroll_at = None;
+                }
+                ui.add_space(4.0);
+            });
+        }
+
         // ---- footer controls ----
         egui::Panel::bottom("controls").show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -102,6 +118,14 @@ impl eframe::App for LyricsApp {
                 if self.offset_ms != 0 && ui.small_button("reset").clicked() {
                     self.offset_ms = 0;
                 }
+                ui.separator();
+                if ui
+                    .selectable_label(self.search.open, "Search…")
+                    .on_hover_text("Wrong or missing lyrics? Search LRCLIB yourself")
+                    .clicked()
+                {
+                    self.search.toggle(now.as_ref());
+                }
             });
         });
 
@@ -109,7 +133,7 @@ impl eframe::App for LyricsApp {
         egui::CentralPanel::default().show(ui, |ui| match &lyrics {
             Lyrics::Idle => {}
             Lyrics::Loading => centered(ui, "Looking up lyrics…"),
-            Lyrics::NotFound => centered(ui, "No lyrics found on LRCLIB for this track."),
+            Lyrics::NotFound => centered(ui, "No lyrics found on LRCLIB for this track.\nTry Search… below."),
             Lyrics::Instrumental => centered(ui, "♪ Instrumental ♪"),
             Lyrics::Error(e) => centered(ui, &format!("Couldn't load lyrics:\n{e}\n\nRetrying shortly…")),
             Lyrics::Plain(text) => {

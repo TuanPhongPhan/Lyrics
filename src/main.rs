@@ -5,6 +5,7 @@ mod app;
 mod lrc;
 mod lrclib;
 mod media;
+mod search;
 mod worker;
 
 use std::sync::{Arc, Mutex};

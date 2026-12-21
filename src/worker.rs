@@ -19,6 +19,10 @@ pub enum Lyrics {
     Error(String),
 }
 
+pub type TrackKey = (String, String);
+/// Lyrics plus the "Artist — Title" label of the LRCLIB record they came from.
+pub type Found = (Lyrics, Option<String>);
+
 #[derive(Debug, Default)]
 pub struct Shared {
     pub now: Option<NowPlaying>,
@@ -26,6 +30,9 @@ pub struct Shared {
     /// "Artist — Title" of the LRCLIB record that was matched.
     pub matched: Option<String>,
     pub media_error: Option<String>,
+    /// Lyrics per track. Also written by the UI when the user picks a search result,
+    /// so a manual choice sticks when the same track plays again.
+    pub cache: HashMap<TrackKey, Found>,
 }
 
 pub type State = Arc<Mutex<Shared>>;
@@ -61,7 +68,6 @@ fn run(state: State, ctx: eframe::egui::Context) {
     state.lock().unwrap().media_error = None;
 
     let client = Client::new();
-    let mut cache: HashMap<(String, String), (Lyrics, Option<String>)> = HashMap::new();
     let mut current_key: Option<(String, String)> = None;
     let mut last_error: Option<Instant> = None;
 
@@ -86,17 +92,24 @@ fn run(state: State, ctx: eframe::egui::Context) {
         if changed {
             current_key = key.clone();
             if let (Some(np), Some(key)) = (now, key) {
-                let (lyrics, matched) = match cache.get(&key) {
-                    Some(hit) => hit.clone(),
+                let cached = state.lock().unwrap().cache.get(&key).cloned();
+                let (lyrics, matched) = match cached {
+                    Some(hit) => hit,
                     None => {
                         let result = fetch(&client, &np);
-                        if !matches!(result.0, Lyrics::Error(_)) {
-                            cache.insert(key, result.clone());
-                            last_error = None;
+                        let mut s = state.lock().unwrap();
+                        if let Some(picked) = s.cache.get(&key) {
+                            // The user picked a search result while we were fetching: keep it.
+                            picked.clone()
                         } else {
-                            last_error = Some(Instant::now());
+                            if matches!(result.0, Lyrics::Error(_)) {
+                                last_error = Some(Instant::now());
+                            } else {
+                                s.cache.insert(key.clone(), result.clone());
+                                last_error = None;
+                            }
+                            result
                         }
-                        result
                     }
                 };
                 let mut s = state.lock().unwrap();
@@ -111,7 +124,7 @@ fn run(state: State, ctx: eframe::egui::Context) {
     }
 }
 
-fn fetch(client: &Client, np: &NowPlaying) -> (Lyrics, Option<String>) {
+fn fetch(client: &Client, np: &NowPlaying) -> Found {
     let duration = np.duration.map(|d| d.as_secs_f64());
     match client.find(&np.title, &np.artist, &np.album, duration) {
         Ok(Some(r)) => {
@@ -123,7 +136,7 @@ fn fetch(client: &Client, np: &NowPlaying) -> (Lyrics, Option<String>) {
     }
 }
 
-fn to_lyrics(r: Record) -> Lyrics {
+pub fn to_lyrics(r: Record) -> Lyrics {
     if r.instrumental {
         return Lyrics::Instrumental;
     }

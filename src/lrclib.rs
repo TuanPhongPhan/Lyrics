@@ -8,7 +8,6 @@ const USER_AGENT: &str = concat!("Lyrics v", env!("CARGO_PKG_VERSION"), " (local
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[allow(dead_code)] // kept for future use (e.g. manual search UI)
 pub struct Record {
     pub id: i64,
     pub track_name: String,
@@ -88,6 +87,11 @@ impl Client {
             params.push(("duration", (d.round() as u32).to_string()));
         }
         self.request::<Record>("/get", &params)
+    }
+
+    /// Free-text search over title, artist and album (for the manual search box).
+    pub fn search_text(&self, query: &str) -> Result<Vec<Record>, String> {
+        self.search(&[("q", query.trim().to_string())])
     }
 
     fn search(&self, params: &[(&str, String)]) -> Result<Vec<Record>, String> {
