@@ -11,6 +11,7 @@ mod media;
 mod mini;
 mod search;
 mod theme;
+mod tray;
 mod worker;
 
 use std::sync::{Arc, Mutex};
@@ -24,11 +25,12 @@ fn app_icon() -> eframe::egui::IconData {
 }
 
 fn main() -> eframe::Result {
+    let icon = app_icon();
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Lyrics")
             .with_app_id("lyrics")
-            .with_icon(app_icon())
+            .with_icon(icon.clone())
             .with_inner_size([440.0, 640.0])
             .with_min_inner_size([280.0, 80.0])
             // Needed for mini mode's rounded corners; can't be switched on later.
@@ -44,7 +46,8 @@ fn main() -> eframe::Result {
             cc.egui_ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
             let state = Arc::new(Mutex::new(worker::Shared::default()));
             let commands = worker::spawn(state.clone(), cc.egui_ctx.clone());
-            Ok(Box::new(app::LyricsApp::new(cc, state, commands)))
+            let tray = tray::Tray::new(&cc.egui_ctx, &icon);
+            Ok(Box::new(app::LyricsApp::new(cc, state, commands, tray)))
         }),
     )
 }

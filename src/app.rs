@@ -5,6 +5,7 @@ use crate::media::NowPlaying;
 use crate::mini::{self, MiniAction};
 use crate::search::SearchPanel;
 use crate::theme::{self, Palette, ScriptFonts, icon, lerp_color};
+use crate::tray::TrayEvent;
 use crate::worker::{Command, Lyrics, State, TrackKey};
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Label, Layout, Margin, Mesh, Popup, PopupCloseBehavior,
@@ -80,10 +81,18 @@ pub struct LyricsApp {
     last_track: Option<TrackKey>,
     /// Whether "Start with Windows" is on (read from the registry).
     autostart: bool,
+    tray: Option<crate::tray::Tray>,
+    /// False while hidden to the tray.
+    visible: bool,
 }
 
 impl LyricsApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, state: State, commands: Sender<Command>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        state: State,
+        commands: Sender<Command>,
+        tray: Option<crate::tray::Tray>,
+    ) -> Self {
         let settings: Settings = cc
             .storage
             .and_then(|s| eframe::get_value(s, eframe::APP_KEY))
@@ -107,6 +116,8 @@ impl LyricsApp {
             fonts_checked: None,
             last_track: None,
             autostart: crate::autostart::is_enabled(),
+            tray,
+            visible: true,
         }
     }
 
@@ -207,6 +218,48 @@ impl LyricsApp {
         }
     }
 
+    /// Hide to the tray (also removes the taskbar button) or bring back.
+    fn set_visible(&mut self, ctx: &egui::Context, visible: bool) {
+        self.visible = visible;
+        ctx.send_viewport_cmd(ViewportCommand::Visible(visible));
+        if visible {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
+    }
+
+    /// Act on tray-menu clicks and global shortcuts, and keep the tray menu current.
+    fn handle_tray(&mut self, ctx: &egui::Context) {
+        let Some(tray) = &self.tray else { return };
+        let events: Vec<TrayEvent> = std::iter::from_fn(|| tray.poll()).collect();
+        for event in events {
+            match event {
+                TrayEvent::ToggleVisible => self.set_visible(ctx, !self.visible),
+                TrayEvent::ToggleMini => {
+                    if !self.visible {
+                        self.set_visible(ctx, true);
+                    }
+                    let mini = !self.settings.mini;
+                    self.set_mini(ctx, mini);
+                }
+                TrayEvent::ToggleOnTop => {
+                    self.settings.always_on_top = !self.settings.always_on_top;
+                    self.apply_level(ctx);
+                }
+                TrayEvent::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
+            }
+        }
+        let tooltip = match &self.state.lock().unwrap().now {
+            Some(n) if !n.artist.is_empty() => format!("{} by {}", n.title, n.artist),
+            Some(n) => n.title.clone(),
+            None => "Lyrics".to_owned(),
+        };
+        let (visible, mini, on_top) = (self.visible, self.settings.mini, self.settings.always_on_top);
+        if let Some(tray) = &mut self.tray {
+            tray.sync(visible, mini, on_top, &tooltip);
+        }
+    }
+
     fn apply_level(&self, ctx: &egui::Context) {
         let on_top = self.settings.mini || self.settings.always_on_top;
         let level = if on_top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal };
@@ -215,6 +268,10 @@ impl LyricsApp {
 }
 
 impl eframe::App for LyricsApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_tray(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let snap = self.snapshot();
