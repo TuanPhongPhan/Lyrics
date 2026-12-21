@@ -18,6 +18,8 @@ pub const SIZE: Vec2 = Vec2::new(520.0, 96.0);
 const SLIDE: f32 = 0.35;
 const COVER: f32 = 56.0;
 const GAP: f32 = 4.0;
+/// The card's corner radius; the progress line stays inside it.
+const CORNER: f32 = 14.0;
 /// Seconds for a word to brighten once it's sung (matches the full view).
 const WORD_FADE: f32 = 0.15;
 
@@ -50,7 +52,22 @@ pub fn show(
     // Rounded, slightly see-through card filling the window.
     let fill = lerp_color(p.bg_top, p.bg_bottom, 0.35);
     let fill = Color32::from_rgba_unmultiplied(fill.r(), fill.g(), fill.b(), 235);
-    ui.painter().rect_filled(rect, 14, fill);
+    ui.painter().rect_filled(rect, CORNER, fill);
+
+    // Song progress along the bottom edge, inset past the rounded corners.
+    if let Some(frac) = now.and_then(NowPlaying::progress) {
+        let line = Rect::from_x_y_ranges(
+            rect.left() + CORNER..=rect.right() - CORNER,
+            rect.bottom() - 4.0..=rect.bottom() - 2.0,
+        );
+        let track = Color32::from_rgba_unmultiplied(p.ink.r(), p.ink.g(), p.ink.b(), 22);
+        ui.painter().rect_filled(line, 1, track);
+        if frac > 0.0 {
+            let mut done = line;
+            done.set_width(line.width() * frac);
+            ui.painter().rect_filled(done, 1, p.accent);
+        }
+    }
 
     // Drag anywhere to move; double-click to go back to the full window.
     let bg = ui.interact(rect, ui.id().with("mini-drag"), Sense::click_and_drag());

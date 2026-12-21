@@ -43,6 +43,12 @@ impl NowPlaying {
             _ => pos,
         }
     }
+
+    /// How far into the song we are, 0..=1 (None if the player gives no length).
+    pub fn progress(&self) -> Option<f32> {
+        let d = self.duration?;
+        Some((self.position_now().as_secs_f32() / d.as_secs_f32().max(1.0)).clamp(0.0, 1.0))
+    }
 }
 
 pub struct Media {

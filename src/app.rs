@@ -558,9 +558,7 @@ fn progress_line(ui: &mut egui::Ui, now: Option<&NowPlaying>, p: &Palette) {
     let rect = egui::Rect::from_x_y_ranges(full.left() - 20.0..=full.right() + 20.0, rect.y_range());
     let track = Color32::from_rgba_unmultiplied(p.ink.r(), p.ink.g(), p.ink.b(), 22);
     ui.painter().rect_filled(rect, 0, track);
-    let frac = now
-        .and_then(|n| n.duration.map(|d| (n.position_now().as_secs_f32() / d.as_secs_f32().max(1.0)).clamp(0.0, 1.0)))
-        .unwrap_or(0.0);
+    let frac = now.and_then(NowPlaying::progress).unwrap_or(0.0);
     if frac > 0.0 {
         let mut done = rect;
         done.set_width(rect.width() * frac);
