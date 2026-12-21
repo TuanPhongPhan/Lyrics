@@ -1,0 +1,238 @@
+//! Client for the LRCLIB API (https://lrclib.net/docs).
+
+use serde::Deserialize;
+use std::time::Duration;
+
+const BASE: &str = "https://lrclib.net/api";
+const USER_AGENT: &str = concat!("Lyrics v", env!("CARGO_PKG_VERSION"), " (local desktop app)");
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)] // kept for future use (e.g. manual search UI)
+pub struct Record {
+    pub id: i64,
+    pub track_name: String,
+    pub artist_name: String,
+    #[serde(default)]
+    pub album_name: Option<String>,
+    #[serde(default)]
+    pub duration: f64,
+    #[serde(default)]
+    pub instrumental: bool,
+    pub plain_lyrics: Option<String>,
+    pub synced_lyrics: Option<String>,
+}
+
+pub struct Client {
+    agent: ureq::Agent,
+}
+
+impl Client {
+    pub fn new() -> Self {
+        let agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(10)))
+            .user_agent(USER_AGENT)
+            .build()
+            .into();
+        Self { agent }
+    }
+
+    /// Best-effort lookup: exact `/api/get` first, then `/api/search` fallbacks.
+    /// Returns `Ok(None)` when nothing was found.
+    pub fn find(
+        &self,
+        title: &str,
+        artist: &str,
+        album: &str,
+        duration_secs: Option<f64>,
+    ) -> Result<Option<Record>, String> {
+        if !artist.is_empty() {
+            if let Some(r) = self.get(title, artist, album, duration_secs)? {
+                return Ok(Some(r));
+            }
+        }
+
+        let clean = clean_title(title);
+        let mut queries: Vec<Vec<(&str, String)>> = Vec::new();
+        if !artist.is_empty() {
+            queries.push(vec![("track_name", clean.clone()), ("artist_name", artist.to_string())]);
+        }
+        // Browser/YouTube titles often look like "Artist - Song"; a free-text query handles that.
+        queries.push(vec![("q", format!("{artist} {clean}").trim().to_string())]);
+
+        for q in queries {
+            let results = self.search(&q)?;
+            if let Some(best) = pick_best(results, duration_secs) {
+                return Ok(Some(best));
+            }
+        }
+        Ok(None)
+    }
+
+    fn get(
+        &self,
+        title: &str,
+        artist: &str,
+        album: &str,
+        duration_secs: Option<f64>,
+    ) -> Result<Option<Record>, String> {
+        let mut params = vec![
+            ("track_name", title.to_string()),
+            ("artist_name", artist.to_string()),
+        ];
+        if !album.is_empty() {
+            params.push(("album_name", album.to_string()));
+        }
+        if let Some(d) = duration_secs.filter(|d| (1.0..=3600.0).contains(d)) {
+            params.push(("duration", (d.round() as u32).to_string()));
+        }
+        self.request::<Record>("/get", &params)
+    }
+
+    fn search(&self, params: &[(&str, String)]) -> Result<Vec<Record>, String> {
+        Ok(self.request::<Vec<Record>>("/search", params)?.unwrap_or_default())
+    }
+
+    /// GET with retry on 429/503 (honours `Retry-After`). 404 → `Ok(None)`.
+    fn request<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        params: &[(&str, String)],
+    ) -> Result<Option<T>, String> {
+        let url = format!("{BASE}{path}");
+        for attempt in 0..3 {
+            let mut req = self.agent.get(&url);
+            for (k, v) in params {
+                req = req.query(*k, v);
+            }
+            let mut resp = req.call().map_err(|e| format!("network error: {e}"))?;
+            let status = resp.status().as_u16();
+            match status {
+                200 => {
+                    return resp
+                        .body_mut()
+                        .read_json::<T>()
+                        .map(Some)
+                        .map_err(|e| format!("bad response from LRCLIB: {e}"));
+                }
+                404 => return Ok(None),
+                429 | 503 if attempt < 2 => {
+                    let wait = resp
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                        .unwrap_or(1)
+                        .min(30);
+                    std::thread::sleep(Duration::from_millis(wait * 1000 + 250 * attempt));
+                }
+                _ => {
+                    let body = resp.body_mut().read_to_string().unwrap_or_default();
+                    return Err(format!("LRCLIB returned {status}: {}", body.trim()));
+                }
+            }
+        }
+        Err("LRCLIB is busy, try again later".into())
+    }
+}
+
+/// Prefer records with synced lyrics, then the closest duration (within 10s if known).
+fn pick_best(results: Vec<Record>, duration_secs: Option<f64>) -> Option<Record> {
+    let score = |r: &Record| {
+        let has_lyrics = r.synced_lyrics.is_some() || r.plain_lyrics.is_some() || r.instrumental;
+        let synced = r.synced_lyrics.is_some();
+        let diff = duration_secs.map(|d| (r.duration - d).abs()).unwrap_or(0.0);
+        (has_lyrics, synced, diff)
+    };
+    results
+        .into_iter()
+        .filter(|r| match duration_secs {
+            Some(d) if d > 0.0 => (r.duration - d).abs() <= 10.0,
+            _ => true,
+        })
+        .filter(|r| score(r).0)
+        .min_by(|a, b| {
+            let (_, sa, da) = score(a);
+            let (_, sb, db) = score(b);
+            sb.cmp(&sa).then(da.total_cmp(&db))
+        })
+}
+
+/// Remove common noise from titles: "(Official Video)", "- Remastered 2011", "[Lyrics]", "feat. X".
+pub fn clean_title(title: &str) -> String {
+    let mut s = title.to_string();
+
+    // Drop bracketed parts that are noise: (...) and [...]
+    let noise = [
+        "official", "video", "audio", "lyric", "remaster", "live", "hd", "hq", "4k", "mv", "visualizer",
+        "feat", "ft.", "explicit", "clean", "version",
+    ];
+    for (open, close) in [('(', ')'), ('[', ']')] {
+        loop {
+            let Some(start) = s.find(open) else { break };
+            let Some(len) = s[start..].find(close) else { break };
+            let inner = s[start + 1..start + len].to_lowercase();
+            if noise.iter().any(|n| inner.contains(n)) {
+                s.replace_range(start..start + len + 1, "");
+            } else {
+                // keep it but stop scanning to avoid looping forever
+                break;
+            }
+        }
+    }
+
+    // " - Remastered 2011", " - Live at ..." suffixes
+    if let Some(i) = s.rfind(" - ") {
+        let tail = s[i + 3..].to_lowercase();
+        if ["remaster", "live", "version", "mix", "edit", "mono", "stereo"].iter().any(|n| tail.contains(n)) {
+            s.truncate(i);
+        }
+    }
+
+    // trailing "feat. X" / "ft. X"
+    let lower = s.to_lowercase();
+    for marker in [" feat. ", " ft. ", " featuring "] {
+        if let Some(i) = lower.find(marker) {
+            s.truncate(i);
+            break;
+        }
+    }
+
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleans_titles() {
+        assert_eq!(clean_title("Song (Official Video)"), "Song");
+        assert_eq!(clean_title("Song - Remastered 2011"), "Song");
+        assert_eq!(clean_title("Song [Lyrics] (feat. Bob)"), "Song");
+        assert_eq!(clean_title("Song feat. Bob"), "Song");
+        assert_eq!(clean_title("Song (Interlude)"), "Song (Interlude)");
+        assert_eq!(clean_title("Plain"), "Plain");
+    }
+
+    fn rec(duration: f64, synced: bool) -> Record {
+        Record {
+            id: 0,
+            track_name: String::new(),
+            artist_name: String::new(),
+            album_name: None,
+            duration,
+            instrumental: false,
+            plain_lyrics: Some("x".into()),
+            synced_lyrics: synced.then(|| "[00:01.00]x".into()),
+        }
+    }
+
+    #[test]
+    fn picks_synced_then_closest() {
+        let best = pick_best(vec![rec(200.0, false), rec(205.0, true), rec(201.0, true)], Some(200.0)).unwrap();
+        assert_eq!(best.duration, 201.0);
+        assert!(pick_best(vec![rec(300.0, true)], Some(200.0)).is_none());
+    }
+}
