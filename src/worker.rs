@@ -56,8 +56,11 @@ pub type State = Arc<Mutex<Shared>>;
 
 const POLL: Duration = Duration::from_millis(500);
 const ERROR_RETRY: Duration = Duration::from_secs(15);
-/// Players often publish the cover a moment after the title; keep trying this many polls.
-const COVER_TRIES: u8 = 8;
+/// Players often publish the new cover a moment after the new title (and until
+/// then still hand out the previous song's); check every poll for this long.
+const COVER_TRIES: u8 = 12;
+/// After that, re-check the cover every this many polls in case the player swaps it late.
+const COVER_RECHECK: u32 = 10;
 /// After a seek, trust our own position for this long while the player catches up.
 const SEEK_HOLD: Duration = Duration::from_millis(1500);
 
@@ -94,6 +97,10 @@ fn run(state: State, ctx: eframe::egui::Context, commands: Receiver<Command>) {
     let mut current_key: Option<(String, String)> = None;
     let mut last_error: Option<Instant> = None;
     let mut cover_tries: u8 = 0;
+    let mut cover_check: u32 = 0;
+    // Hash of the thumbnail currently shown, and of the previous song's.
+    let mut cover_hash: Option<u64> = None;
+    let mut stale_hash: Option<u64> = None;
     let mut seek_hold: Option<(Duration, Instant)> = None;
 
     loop {
@@ -127,22 +134,33 @@ fn run(state: State, ctx: eframe::egui::Context, commands: Receiver<Command>) {
                 s.palette = Palette::dusk();
                 s.cover_version += 1;
                 cover_tries = if now.is_some() { COVER_TRIES } else { 0 };
+                stale_hash = cover_hash.take().or(stale_hash);
                 seek_hold = None;
             }
         }
         ctx.request_repaint();
 
         // Cover first: it's local and quick, so colours change before lyrics arrive.
-        if cover_tries > 0 {
-            cover_tries -= 1;
-            if let Some((image, palette)) = media.thumbnail().and_then(|b| decode_cover(&b)) {
-                cover_tries = 0;
-                let mut s = state.lock().unwrap();
-                s.cover = Some(Arc::new(image));
-                s.palette = palette;
-                s.cover_version += 1;
-                drop(s);
-                ctx.request_repaint();
+        cover_check = cover_check.wrapping_add(1);
+        let check = cover_tries > 0 || (now.is_some() && cover_check % COVER_RECHECK == 0);
+        if check {
+            let last_try = cover_tries == 1;
+            cover_tries = cover_tries.saturating_sub(1);
+            if let Some(bytes) = media.thumbnail() {
+                let hash = hash_bytes(&bytes);
+                // While retries remain, the previous song's picture is most likely stale.
+                let stale = if cover_tries > 0 || last_try { stale_hash } else { None };
+                if cover_action(hash, cover_hash, stale, last_try) == CoverAction::Apply {
+                    if let Some((image, palette)) = decode_cover(&bytes) {
+                        cover_hash = Some(hash);
+                        let mut s = state.lock().unwrap();
+                        s.cover = Some(Arc::new(image));
+                        s.palette = palette;
+                        s.cover_version += 1;
+                        drop(s);
+                        ctx.request_repaint();
+                    }
+                }
             }
         }
 
@@ -245,5 +263,65 @@ pub fn to_lyrics(r: Record) -> Lyrics {
     match r.plain_lyrics {
         Some(p) if !p.trim().is_empty() => Lyrics::Plain(p),
         _ => Lyrics::NotFound,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CoverAction {
+    Skip,
+    Apply,
+}
+
+/// Decide what to do with a thumbnail read from the player.
+/// `shown` is the cover on screen; `stale` the previous song's cover (only
+/// passed while we're still waiting for this song's); on the `last_try`
+/// a stale-looking cover is accepted, since songs from one album share it.
+fn cover_action(read: u64, shown: Option<u64>, stale: Option<u64>, last_try: bool) -> CoverAction {
+    if shown == Some(read) || (stale == Some(read) && !last_try) {
+        CoverAction::Skip
+    } else {
+        CoverAction::Apply
+    }
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn previous_songs_cover_is_rejected_while_waiting() {
+        assert_eq!(cover_action(1, None, Some(1), false), CoverAction::Skip);
+    }
+
+    #[test]
+    fn previous_songs_cover_is_accepted_on_last_try() {
+        // Same album: the cover really is the same.
+        assert_eq!(cover_action(1, None, Some(1), true), CoverAction::Apply);
+    }
+
+    #[test]
+    fn unchanged_cover_is_skipped() {
+        assert_eq!(cover_action(2, Some(2), None, false), CoverAction::Skip);
+        assert_eq!(cover_action(2, Some(2), Some(1), true), CoverAction::Skip);
+    }
+
+    #[test]
+    fn new_cover_is_applied() {
+        assert_eq!(cover_action(3, None, Some(1), false), CoverAction::Apply);
+        // A late swap after the first cover was shown.
+        assert_eq!(cover_action(3, Some(2), None, false), CoverAction::Apply);
+    }
+
+    #[test]
+    fn hash_tells_pictures_apart() {
+        assert_eq!(hash_bytes(b"abc"), hash_bytes(b"abc"));
+        assert_ne!(hash_bytes(b"abc"), hash_bytes(b"abd"));
     }
 }
