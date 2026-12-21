@@ -15,6 +15,9 @@ const MANUAL_SCROLL_HOLD: Duration = Duration::from_secs(4);
 const SIDE: i8 = 22;
 const SIZE_REST: f32 = 19.0;
 const SIZE_CURRENT: f32 = 26.0;
+const TOP_PAD: f32 = 16.0;
+/// How far below centre the reading position target extends, as a share of the view height.
+const READING_SHIFT: f32 = 0.3;
 
 #[derive(Default)]
 pub struct LyricsView {
@@ -130,16 +133,19 @@ impl LyricsView {
         }
         let follow = self.manual_scroll_at.is_none();
 
-        let pad = (ui.available_height() * 0.4).max(40.0);
+        let view_h = ui.available_height();
+        // Room below the last line so it can still reach the reading position.
+        let bottom_pad = (view_h * 0.6).max(40.0);
         let width = ui.available_width() - 2.0 * SIDE as f32;
         let area = ui.max_rect();
-        egui::ScrollArea::vertical()
+        let out = egui::ScrollArea::vertical()
             .auto_shrink(false)
             .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
             .show(ui, |ui| {
                 padded(ui, |ui| {
                     ui.set_max_width(width);
-                    ui.add_space(pad);
+                    // Small top gap: early lines stay at the top instead of being centred.
+                    ui.add_space(TOP_PAD);
                     for (i, line) in lines.iter().enumerate() {
                         let is_current = Some(i) == current;
                         // Current line grows in; the previous one shrinks back.
@@ -183,21 +189,27 @@ impl LyricsView {
 
                         if is_current && follow && self.recenter {
                             self.recenter = false;
-                            resp.scroll_to_me_animation(
+                            // Centre a rect that extends below the line, so the line
+                            // itself rests about a third of the way down.
+                            let mut target = resp.rect;
+                            target.max.y += view_h * READING_SHIFT;
+                            ui.scroll_to_rect_animation(
+                                target,
                                 Some(Align::Center),
                                 ScrollAnimation::new(900.0, egui::Rangef::new(0.25, 0.55)),
                             );
                         }
                     }
-                    ui.add_space(pad);
+                    ui.add_space(bottom_pad);
                 });
             });
-        fade_edges(ui, area, p);
+        // No top fade at the very top, so the first line isn't dimmed.
+        fade_edges(ui, area, p, out.state.offset.y > 1.0);
     }
 }
 
 /// Soften where lines scroll under the header and off the bottom.
-fn fade_edges(ui: &egui::Ui, area: egui::Rect, p: &Palette) {
+fn fade_edges(ui: &egui::Ui, area: egui::Rect, p: &Palette, top: bool) {
     const H: f32 = 36.0;
     let screen = ui.ctx().content_rect();
     // Background colour at a given y, matching the window gradient.
@@ -219,7 +231,9 @@ fn fade_edges(ui: &egui::Ui, area: egui::Rect, p: &Palette) {
         mesh.add_triangle(1, 3, 2);
         ui.painter().add(egui::Shape::mesh(mesh));
     };
-    band(area.top(), true);
+    if top {
+        band(area.top(), true);
+    }
     band(area.bottom() - H, false);
 }
 
