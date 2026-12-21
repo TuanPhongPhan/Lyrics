@@ -19,7 +19,7 @@ use std::time::Duration;
 
 const PALETTE_FADE: f64 = 0.6;
 const CONTROLS_IDLE: f32 = 2.0;
-const DEFAULT_SIZE: [f32; 2] = [440.0, 640.0];
+pub const DEFAULT_SIZE: [f32; 2] = [400.0, 520.0];
 const OFFSET_STEP: i64 = 250;
 
 /// Saved between runs.

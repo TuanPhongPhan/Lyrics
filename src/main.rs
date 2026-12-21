@@ -31,7 +31,7 @@ fn main() -> eframe::Result {
             .with_title("Lyrics")
             .with_app_id("lyrics")
             .with_icon(icon.clone())
-            .with_inner_size([440.0, 640.0])
+            .with_inner_size(app::DEFAULT_SIZE)
             .with_min_inner_size([280.0, 80.0])
             // Needed for mini mode's rounded corners; can't be switched on later.
             .with_transparent(true),
