@@ -29,7 +29,7 @@ const GLOW_RINGS: [(f32, usize, f32); 3] = [(0.3, 6, 0.050), (0.65, 10, 0.028), 
 const REST_SCALE: f32 = 0.96;
 
 /// The playback position as shown: smooth, although players report theirs in small jumps.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Clock {
     shown: Option<f64>,
 }

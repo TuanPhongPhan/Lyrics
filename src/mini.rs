@@ -1,5 +1,6 @@
 //! Mini mode: a borderless strip with the current and next line.
 
+use crate::karaoke::{self, Clock, Edges, Look};
 use crate::lrc;
 use crate::lyrics_view::shift;
 use crate::media::NowPlaying;
@@ -20,8 +21,8 @@ const COVER: f32 = 56.0;
 const GAP: f32 = 4.0;
 /// The card's corner radius; the progress line stays inside it.
 const CORNER: f32 = 14.0;
-/// Seconds for a word to brighten once it's sung (matches the full view).
-const WORD_FADE: f32 = 0.15;
+/// Room around the text for the glow of sung words.
+const GLOW_ROOM: f32 = 8.0;
 
 /// State for the slide-up transition (kept in egui's temp memory).
 #[derive(Clone)]
@@ -78,7 +79,15 @@ pub fn show(
         action = MiniAction::Expand;
     }
 
-    let Shown { index, top, second } = shown(lyrics, now, offset_ms);
+    // The same smooth clock as the full view, so words sweep evenly.
+    let playing = now.is_some_and(|n| n.playing);
+    let reported = now.map(|n| n.position_now()).unwrap_or_default();
+    let dt = ui.input(|i| i.unstable_dt) as f64;
+    let shown_at = ui.ctx().data_mut(|d| {
+        d.get_temp_mut_or_default::<Clock>(egui::Id::new("mini-clock")).step(reported.as_secs_f64(), dt, playing)
+    });
+    let pos = shift(Duration::from_secs_f64(shown_at.max(0.0)), offset_ms);
+    let Shown { index, top, second } = shown(lyrics, now, pos);
     let first = top.plain_text();
 
     // Text area: right of the cover, leaving room for the expand button.
@@ -98,7 +107,14 @@ pub fn show(
     // Lay out: the current line always shows in full; the preview only if there's room.
     let painter = ui.painter_at(area);
     let (current, wrapped) = fit_current(&painter, |size| top.job(size, p), width);
-    let colored = top.is_colored();
+    let words = match &top {
+        Top::Words(line) => Some(line.clone()),
+        _ => None,
+    };
+    let dots = matches!(top, Top::Dots(_));
+    if playing && words.is_some() {
+        ui.ctx().request_repaint(); // the sweep moves every frame
+    }
     let next = (!wrapped && !second.is_empty()).then(|| preview(&painter, &second, width));
     let block_h = current.size().y + next.as_ref().map_or(0.0, |g| GAP + g.size().y);
     let top = area.center().y - block_h / 2.0;
@@ -142,8 +158,20 @@ pub fn show(
     }
     // New current line rises from where the preview was, brightening as it goes.
     let y = top + dy * (1.0 - e);
-    if colored {
-        // Word-timed line or gap dots: keep their own per-part colours.
+    if let Some(line) = words {
+        let look = Look {
+            size: current.job.sections.first().map_or(21.0, |s| s.format.font_id.size),
+            rest: p.ink_soft,
+            ink: p.ink,
+            lit: 1.0,
+            pos,
+            start: line.time,
+            edges: Edges { y: area.y_range(), top: 0.0, bottom: 0.0 },
+        };
+        let painter = ui.painter_at(area.expand(GLOW_ROOM));
+        karaoke::paint(&painter, &current, &line.words, egui::pos2(area.left(), y), &look);
+    } else if dots {
+        // Gap dots keep their own colours.
         painter.galley(egui::pos2(area.left(), y), current, p.ink);
     } else {
         painter.galley_with_override_text_color(egui::pos2(area.left(), y), current, lerp_color(p.ink_soft, p.ink, e));
@@ -176,8 +204,8 @@ pub fn show(
 /// What the top line of the strip shows.
 enum Top {
     Text(String),
-    /// Current line with word timings, at this position.
-    Words(lrc::Line, Duration),
+    /// Current line with word timings.
+    Words(lrc::Line),
     /// Instrumental break, this far through.
     Dots(f32),
 }
@@ -186,31 +214,18 @@ impl Top {
     fn plain_text(&self) -> String {
         match self {
             Top::Text(t) => t.clone(),
-            Top::Words(line, _) => line.text.clone(),
+            Top::Words(line) => line.text.clone(),
             Top::Dots(_) => "● ● ●".into(),
         }
     }
 
-    fn is_colored(&self) -> bool {
-        !matches!(self, Top::Text(_))
-    }
-
-    /// Layout at `size`; word lines and dots carry their own colours.
+    /// Layout at `size`; dots carry their own colours.
     fn job(&self, size: f32, p: &Palette) -> LayoutJob {
         let font = FontId::new(size, theme::bold_family());
         match self {
             Top::Text(t) => plain_job(t, size),
-            Top::Words(line, pos) => {
-                let mut job = LayoutJob::default();
-                for w in &line.words {
-                    let sung = if *pos < w.start {
-                        0.0
-                    } else {
-                        (pos.saturating_sub(w.start).as_secs_f32() / WORD_FADE).clamp(0.0, 1.0)
-                    };
-                    job.append(&w.text, 0.0, TextFormat::simple(font.clone(), lerp_color(p.ink_soft, p.ink, sung)));
-                }
-                job
+            Top::Words(line) => {
+                plain_job(&line.words.iter().map(|w| w.text.as_str()).collect::<String>(), size)
             }
             Top::Dots(progress) => {
                 let mut job = LayoutJob::default();
@@ -241,7 +256,7 @@ struct Shown {
 }
 
 /// What to show: the current row and the next lyric line, or a status.
-fn shown(lyrics: &Lyrics, now: Option<&NowPlaying>, offset_ms: i64) -> Shown {
+fn shown(lyrics: &Lyrics, now: Option<&NowPlaying>, pos: Duration) -> Shown {
     let status = |top: String, second: &str| Shown { index: None, top: Top::Text(top), second: second.into() };
     let Some(np) = now else {
         return status("Play something".into(), "Lyrics show up here.");
@@ -249,7 +264,6 @@ fn shown(lyrics: &Lyrics, now: Option<&NowPlaying>, offset_ms: i64) -> Shown {
     let track = || format!("{} by {}", np.title, np.artist);
     match lyrics {
         Lyrics::Synced(lines) => {
-            let pos = shift(np.position_now(), offset_ms);
             let rows = lrc::rows(lines);
             let current = lrc::current_row(&rows, pos);
             // Next row that is a lyric line.
@@ -265,7 +279,7 @@ fn shown(lyrics: &Lyrics, now: Option<&NowPlaying>, offset_ms: i64) -> Shown {
             match current {
                 Some(r) => {
                     let top = match rows[r].1 {
-                        lrc::Row::Line(i) if !lines[i].words.is_empty() => Top::Words(lines[i].clone(), pos),
+                        lrc::Row::Line(i) if !lines[i].words.is_empty() => Top::Words(lines[i].clone()),
                         lrc::Row::Line(i) => Top::Text(lines[i].text.clone()),
                         lrc::Row::Gap { start, end } => Top::Dots(lrc::gap_progress(start, end, pos)),
                     };

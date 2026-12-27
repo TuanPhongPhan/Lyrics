@@ -33,7 +33,7 @@ No account, API key or player plugin is needed.
 - Colours taken from the album cover, with contrast checked against WCAG.
 - **Moving background:** the blurred cover drifts slowly behind the lyrics while music plays.
 - **Wide layout:** a large cover beside large lyrics. The window opens this way; make it smaller than 760 × 400 for the compact layout.
-- **Mini mode:** a compact strip with the cover, the current line, the next line and a progress line. It moves to the bottom-right corner, and returns to its previous size and position when you expand it.
+- **Mini mode:** a compact strip with the cover, the current line with the same word sweep, the next line and a progress line. It moves to the bottom-right corner, and returns to its previous size and position when you expand it.
 - Playback controls (previous, play/pause, next) appear when you hover over the window.
 - Window size, position, mode and settings are remembered between launches.
 
