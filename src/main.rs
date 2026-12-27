@@ -3,15 +3,19 @@
 
 mod app;
 mod autostart;
+mod backdrop;
 mod corner;
+mod karaoke;
 mod lrc;
 mod lrclib;
 mod lyrics_view;
 mod media;
 mod mini;
+mod scroll;
 mod search;
 mod theme;
 mod tray;
+mod unison;
 mod worker;
 
 use std::sync::{Arc, Mutex};

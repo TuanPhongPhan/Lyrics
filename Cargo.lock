@@ -10,6 +10,7 @@ dependencies = [
  "embed-resource",
  "global-hotkey",
  "image",
+ "quick-xml",
  "serde",
  "serde_json",
  "serde_norway",

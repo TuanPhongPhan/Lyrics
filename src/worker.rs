@@ -1,9 +1,10 @@
 //! Background thread: polls the media session and fetches lyrics on track change.
 
 use crate::lrc::{self, Line};
-use crate::lrclib::{Client, Record};
+use crate::lrclib::{self, Client, Record};
 use crate::media::{Media, NowPlaying};
 use crate::theme::Palette;
+use crate::unison;
 use eframe::egui::ColorImage;
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -32,14 +33,14 @@ pub enum Lyrics {
 }
 
 pub type TrackKey = (String, String);
-/// Lyrics plus the "Artist — Title" label of the LRCLIB record they came from.
+/// Lyrics plus their "Source: Artist — Title" label.
 pub type Found = (Lyrics, Option<String>);
 
 #[derive(Debug, Default)]
 pub struct Shared {
     pub now: Option<NowPlaying>,
     pub lyrics: Lyrics,
-    /// "Artist — Title" of the LRCLIB record that was matched.
+    /// "Source: Artist — Title" of the lyrics that were matched.
     pub matched: Option<String>,
     pub media_error: Option<String>,
     /// Lyrics per track. Also written by the UI when the user picks a search result,
@@ -47,6 +48,9 @@ pub struct Shared {
     pub cache: HashMap<TrackKey, Found>,
     /// Cover art of the current track, and the palette taken from it.
     pub cover: Option<Arc<ColorImage>>,
+    /// The cover at a size for the wide layout, and blurred for the background.
+    pub cover_large: Option<Arc<ColorImage>>,
+    pub backdrop: Option<Arc<ColorImage>>,
     pub palette: Palette,
     /// Bumped whenever `cover` changes, so the UI knows to reload its texture.
     pub cover_version: u64,
@@ -94,6 +98,7 @@ fn run(state: State, ctx: eframe::egui::Context, commands: Receiver<Command>) {
     state.lock().unwrap().media_error = None;
 
     let client = Client::new();
+    let unison = unison::Client::new();
     let mut current_key: Option<(String, String)> = None;
     let mut last_error: Option<Instant> = None;
     let mut cover_tries: u8 = 0;
@@ -131,6 +136,8 @@ fn run(state: State, ctx: eframe::egui::Context, commands: Receiver<Command>) {
             }
             if key != current_key {
                 s.cover = None;
+                s.cover_large = None;
+                s.backdrop = None;
                 s.palette = Palette::dusk();
                 s.cover_version += 1;
                 cover_tries = if now.is_some() { COVER_TRIES } else { 0 };
@@ -151,11 +158,13 @@ fn run(state: State, ctx: eframe::egui::Context, commands: Receiver<Command>) {
                 // While retries remain, the previous song's picture is most likely stale.
                 let stale = if cover_tries > 0 || last_try { stale_hash } else { None };
                 if cover_action(hash, cover_hash, stale, last_try) == CoverAction::Apply {
-                    if let Some((image, palette)) = decode_cover(&bytes) {
+                    if let Some(cover) = decode_cover(&bytes) {
                         cover_hash = Some(hash);
                         let mut s = state.lock().unwrap();
-                        s.cover = Some(Arc::new(image));
-                        s.palette = palette;
+                        s.cover = Some(Arc::new(cover.small));
+                        s.cover_large = Some(Arc::new(cover.large));
+                        s.backdrop = Some(Arc::new(cover.backdrop));
+                        s.palette = cover.palette;
                         s.cover_version += 1;
                         drop(s);
                         ctx.request_repaint();
@@ -171,7 +180,7 @@ fn run(state: State, ctx: eframe::egui::Context, commands: Receiver<Command>) {
                 let (lyrics, matched) = match cached {
                     Some(hit) => hit,
                     None => {
-                        let result = fetch(&client, &np);
+                        let result = fetch(&client, &unison, &np);
                         let mut s = state.lock().unwrap();
                         if let Some(picked) = s.cache.get(&key) {
                             // The user picked a search result while we were fetching: keep it.
@@ -222,27 +231,96 @@ fn run(state: State, ctx: eframe::egui::Context, commands: Receiver<Command>) {
     }
 }
 
-fn decode_cover(bytes: &[u8]) -> Option<(ColorImage, Palette)> {
-    let img = image::load_from_memory(bytes).ok()?.thumbnail(256, 256).to_rgba8();
-    let size = [img.width() as usize, img.height() as usize];
-    let image = ColorImage::from_rgba_unmultiplied(size, img.as_raw());
-    let palette = Palette::from_pixels(size[0], size[1], &image.pixels);
-    Some((image, palette))
+struct Cover {
+    small: ColorImage,
+    large: ColorImage,
+    backdrop: ColorImage,
+    palette: Palette,
 }
 
-fn fetch(client: &Client, np: &NowPlaying) -> Found {
-    let duration = np.duration.map(|d| d.as_secs_f64());
-    match client.find(&np.title, &np.artist, &np.album, duration) {
-        Ok(Some(r)) => {
-            let matched = Some(format!("{} — {}", r.artist_name, r.track_name));
-            (to_lyrics(r), matched)
+fn decode_cover(bytes: &[u8]) -> Option<Cover> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let fit = |side: u32| {
+        // Only ever shrink: small covers look better scaled up on screen.
+        let side = side.min(img.width().max(img.height()));
+        let img = img.thumbnail(side, side).to_rgba8();
+        ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw())
+    };
+    let (small, large) = (fit(256), fit(1024));
+    let palette = Palette::from_pixels(small.size[0], small.size[1], &small.pixels);
+    let backdrop = crate::backdrop::image(&small, &palette);
+    Some(Cover { small, large, backdrop, palette })
+}
+
+/// Best lyrics for the track: word-timed ones from LRCLIB, then Unison, then line-timed,
+/// then plain.
+fn fetch(client: &Client, unison: &unison::Client, np: &NowPlaying) -> Found {
+    let secs = np.duration.map(|d| d.as_secs_f64());
+    let found = client.find(&np.title, &np.artist, &np.album, secs).map(|r| r.map(from_record));
+    let matched = match found {
+        Ok(Some((found, _))) if matches!(found.0, Lyrics::Instrumental) || has_words(&found.0) => return found,
+        other => other,
+    };
+
+    // Look for word timings under the matched song's own name: a video's title and length
+    // can be quite different from the song's.
+    let (title, artist, secs) = match &matched {
+        Ok(Some((_, song))) => {
+            let near = secs.filter(|s| (s - song.secs).abs() <= 10.0);
+            (song.title.clone(), song.artist.clone(), near.or(Some(song.secs)))
         }
-        Ok(None) => (Lyrics::NotFound, None),
-        Err(e) => (Lyrics::Error(e), None),
+        _ => match lrclib::split_artist_title(&np.title) {
+            Some((artist, title)) => (title, artist, secs),
+            None => (lrclib::clean_title(&np.title), np.artist.clone(), secs),
+        },
+    };
+    let secs = secs.filter(|s| *s > 1.0);
+    if let (Ok(Some(_)), Some(secs)) = (&matched, secs) {
+        // A failure here only costs the word timings.
+        if let Ok(Some(r)) = client.find_word_timed(&title, &artist, secs) {
+            let (better, _) = from_record(r);
+            if has_words(&better.0) {
+                return better;
+            }
+        }
+    }
+    let other = unison.find(&title, &artist, &np.album, secs);
+    if let Some(u) = other.as_ref().filter(|u| u.word_timed()) {
+        return from_unison(u);
+    }
+
+    match (matched, other) {
+        (Ok(Some((found, _))), _) if matches!(found.0, Lyrics::Synced(_)) => found,
+        (_, Some(u)) => from_unison(&u),
+        (Ok(Some((found, _))), None) => found,
+        (Ok(None), None) => (Lyrics::NotFound, None),
+        (Err(e), None) => (Lyrics::Error(e), None),
     }
 }
 
-pub fn to_lyrics(r: Record) -> Lyrics {
+fn has_words(lyrics: &Lyrics) -> bool {
+    matches!(lyrics, Lyrics::Synced(lines) if lines.iter().any(|l| !l.words.is_empty()))
+}
+
+/// The song an LRCLIB record is for.
+pub struct Song {
+    title: String,
+    artist: String,
+    secs: f64,
+}
+
+/// A record's lyrics with their label, and the song it is for.
+pub fn from_record(r: Record) -> (Found, Song) {
+    let song = Song { title: r.track_name.clone(), artist: r.artist_name.clone(), secs: r.duration };
+    let label = format!("LRCLIB: {} — {}", r.artist_name, r.track_name);
+    ((to_lyrics(r), Some(label)), song)
+}
+
+fn from_unison(u: &unison::Found) -> Found {
+    (Lyrics::Synced(u.lines.clone()), Some(format!("Unison: {} — {}", u.artist, u.title)))
+}
+
+fn to_lyrics(r: Record) -> Lyrics {
     if r.instrumental {
         return Lyrics::Instrumental;
     }
@@ -323,5 +401,35 @@ mod tests {
     fn hash_tells_pictures_apart() {
         assert_eq!(hash_bytes(b"abc"), hash_bytes(b"abc"));
         assert_ne!(hash_bytes(b"abc"), hash_bytes(b"abd"));
+    }
+
+    /// Asks the real services: `cargo test -- --ignored live_lookup --nocapture`.
+    #[test]
+    #[ignore = "needs the internet"]
+    fn live_lookup_finds_word_timings() {
+        let (client, unison) = (Client::new(), unison::Client::new());
+        let find = |title: &str, artist: &str, secs: u64| {
+            let np = NowPlaying {
+                title: title.into(),
+                artist: artist.into(),
+                album: String::new(),
+                duration: Some(Duration::from_secs(secs)),
+                position: Duration::ZERO,
+                sampled_at: Instant::now(),
+                playing: true,
+                can_seek: false,
+            };
+            let began = Instant::now();
+            let found = fetch(&client, &unison, &np);
+            println!("{title}: {:?}, words: {}, {:?}", found.1, has_words(&found.0), began.elapsed());
+            found
+        };
+        assert!(has_words(&find("the cure", "Olivia Rodrigo", 297).0));
+        assert!(has_words(&find("Blinding Lights", "The Weeknd", 200).0));
+        find("Olivia Rodrigo - the cure (Official Video)", "OliviaRodrigoVEVO", 310);
+        assert!(has_words(&find("APT.", "ROSÉ & Bruno Mars", 170).0));
+        assert!(matches!(find("zzqqxx nothing", "nobody at all zz", 200).0, Lyrics::NotFound));
+        let u = unison.find("the cure", "Olivia Rodrigo", "", Some(297.0)).expect("on Unison");
+        assert!(u.word_timed());
     }
 }

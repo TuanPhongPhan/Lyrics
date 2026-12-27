@@ -138,8 +138,7 @@ impl SearchPanel {
 
 /// Use `r` for the current track, now and whenever it plays again this session.
 fn apply(state: &State, np: &NowPlaying, r: Record) {
-    let matched = Some(format!("{} — {}", r.artist_name, r.track_name));
-    let found = (worker::to_lyrics(r), matched);
+    let (found, _) = worker::from_record(r);
     let mut s = state.lock().unwrap();
     s.cache.insert(np.key(), found.clone());
     s.lyrics = found.0;
@@ -149,6 +148,8 @@ fn apply(state: &State, np: &NowPlaying, r: Record) {
 fn row_text(r: &Record) -> String {
     let kind = if r.instrumental {
         "instrumental"
+    } else if r.has_word_sync {
+        "word by word"
     } else if r.synced_lyrics.is_some() {
         "synced"
     } else if r.plain_lyrics.is_some() {

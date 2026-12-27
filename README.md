@@ -13,15 +13,15 @@
 
 ## Overview
 
-Lyrics is a small desktop app written in Rust. It reads the current track from the Windows media session (SMTC), fetches time-synced lyrics from [LRCLIB](https://lrclib.net), and highlights each line as it's sung. Highlighting is word by word when the lyrics have word timings. The window takes its colours from the album cover, and it can shrink to a mini strip that sits in the corner of your screen, much like picture-in-picture video.
+Lyrics is a small desktop app written in Rust. It reads the current track from the Windows media session (SMTC), fetches time-synced lyrics from [LRCLIB](https://lrclib.net) and [Unison](https://unison.betterlyrics.org), and lights them up karaoke style as they're sung: word by word when the lyrics have word timings, line by line otherwise. The window takes its colours from the album cover, and it can shrink to a mini strip that sits in the corner of your screen, much like picture-in-picture video.
 
 No account, API key or player plugin is needed.
 
 ## Features
 
 ### Lyrics
-- **Synced lyrics** from LRCLIB that follow playback, with smooth fades between lines.
-- **Word-by-word highlighting** for songs whose lyrics include word timings.
+- **Synced lyrics** that follow playback, with lines that ease into place.
+- **Karaoke highlighting** for songs whose lyrics include word timings: light sweeps through each word, and letters lift and glow as they're sung. Versions with word timings are preferred when they match the song's length.
 - **Gap dots (• • •)** that fill up during intros and instrumental breaks.
 - **Click any line to jump** to that point in the song, if the player supports seeking.
 - **Per-song timing fix:** nudge lyrics earlier or later in 250 ms steps. The fix is remembered for that song only.
@@ -31,6 +31,8 @@ No account, API key or player plugin is needed.
 
 ### Look and feel
 - Colours taken from the album cover, with contrast checked against WCAG.
+- **Moving background:** the blurred cover drifts slowly behind the lyrics while music plays.
+- **Wide layout:** a large cover beside large lyrics. The window opens this way; make it smaller than 760 × 400 for the compact layout.
 - **Mini mode:** a compact strip with the cover, the current line, the next line and a progress line. It moves to the bottom-right corner, and returns to its previous size and position when you expand it.
 - Playback controls (previous, play/pause, next) appear when you hover over the window.
 - Window size, position, mode and settings are remembered between launches.
@@ -51,7 +53,7 @@ No account, API key or player plugin is needed.
 ## Requirements
 
 - Windows 10 or 11.
-- An internet connection, to fetch lyrics from LRCLIB.
+- An internet connection, to fetch lyrics from LRCLIB and Unison.
 - To build from source: [Rust](https://rustup.rs) 1.93 or newer with the MSVC toolchain. Edition 2024 is used.
 
 ## Getting started
@@ -89,7 +91,7 @@ Open **Settings → Timing for this song**, then use **−** to show lyrics late
 ## How it works
 
 ```
- Media player ──SMTC──▶ worker thread ──HTTP──▶ LRCLIB API
+ Media player ──SMTC──▶ worker thread ──HTTP──▶ LRCLIB, Unison
                          │  track, position, cover art
                          │  lyrics (LRC or word-timed), palette
                          ▼
@@ -100,7 +102,9 @@ Open **Settings → Timing for this song**, then use **−** to show lyrics late
 
 - **Background thread:** a worker checks the media session every 500 ms and reacts at once to button presses. Between player updates it estimates the playback position from the last reported one.
 - **Lyrics lookup:** it tries LRCLIB's exact `/api/get` first. Then it falls back to a structured search, then the "Artist - Song" split, and finally a free-text search. Results whose length matches the track are preferred.
-- **Word timings:** these come from LRCLIB's `lyricsfile` (YAML) when available. Otherwise standard LRC is used, including `[offset:]` tags and lines with several timestamps.
+- **Word timings:** these come from LRCLIB's `lyricsfile` (YAML), or else from Unison (TTML), and only from a version within 3 seconds of the song's length. Otherwise standard LRC is used, including `[offset:]` tags, `<mm:ss.xx>` word stamps and lines with several timestamps.
+- **What is sent:** LRCLIB and Unison receive the song's title, artist, album and length.
+- **Karaoke drawing:** egui lays text out as one quad per letter. The app moves and recolours those quads each frame, so no shaders are needed.
 - **Cover colours:** the palette comes from grouping the cover's colours by hue, with contrast ratios enforced and covered by tests.
 
 ### Project layout
@@ -109,12 +113,16 @@ Open **Settings → Timing for this song**, then use **−** to show lyrics late
 | --- | --- |
 | `src/main.rs` | Entry point, window setup |
 | `src/app.rs` | Main window, header, controls, settings |
-| `src/lyrics_view.rs` | Scrolling synced lyrics, word highlighting, gap dots |
+| `src/lyrics_view.rs` | Synced lyrics list, gap dots, empty states |
+| `src/karaoke.rs` | Word sweep, letter lift and glow, smooth playback clock |
+| `src/scroll.rs` | Easing lines to their new place |
+| `src/backdrop.rs` | Moving background made from the cover |
 | `src/mini.rs` | Mini strip |
 | `src/worker.rs` | Background polling, lyrics lookup, cover processing |
 | `src/media.rs` | Windows media session (SMTC) access |
 | `src/lrclib.rs` | LRCLIB client and matching |
-| `src/lrc.rs` | LRC and word-timed lyrics parsing, display rows |
+| `src/unison.rs` | Unison client |
+| `src/lrc.rs` | LRC, Lyricsfile and TTML parsing, display rows |
 | `src/theme.rs` | Palette, fonts, visuals |
 | `src/search.rs` | Manual search panel |
 | `src/tray.rs` | Tray icon and global shortcuts |
@@ -130,7 +138,13 @@ cargo test             # unit tests (parsing, matching, palette contrast, ...)
 cargo build --release  # optimised build (thin LTO, stripped)
 ```
 
-One test is ignored by default because it touches the real registry. It turns Start with Windows on and off, and leaves the setting as it found it:
+Two tests are ignored by default. One asks LRCLIB and Unison for real songs:
+
+```powershell
+cargo test -- --ignored live_lookup --nocapture
+```
+
+The other touches the real registry. It turns Start with Windows on and off, and leaves the setting as it found it:
 
 ```powershell
 cargo test -- --ignored autostart
@@ -141,6 +155,8 @@ Settings are stored in `%APPDATA%\lyrics\data\app.ron`. Delete this file to rese
 ## Credits
 
 - Lyrics from [LRCLIB](https://lrclib.net), a free, community-run lyrics database. Missing or wrong lyrics can be fixed there.
+- Word timings also from [Unison](https://unison.betterlyrics.org), the community lyrics database of [Better Lyrics](https://github.com/better-lyrics).
+- The karaoke look is inspired by [Aeri](https://github.com/grapedjuice/aeri) and Better Lyrics. The code here is its own.
 - Built with [egui / eframe](https://github.com/emilk/egui), [windows-rs](https://github.com/microsoft/windows-rs), [tray-icon](https://github.com/tauri-apps/tray-icon) and [global-hotkey](https://github.com/tauri-apps/global-hotkey).
 
 Lyrics shown by the app belong to their respective rights holders.

@@ -277,7 +277,7 @@ fn shown(lyrics: &Lyrics, now: Option<&NowPlaying>, offset_ms: i64) -> Shown {
         Lyrics::Plain(_) => status(np.title.clone(), "Untimed lyrics: open the full window to read them."),
         Lyrics::Loading => status(np.title.clone(), "Finding lyrics…"),
         Lyrics::Instrumental => status(np.title.clone(), "No words in this one."),
-        Lyrics::NotFound => status(track(), "LRCLIB has no lyrics for this song."),
+        Lyrics::NotFound => status(track(), "No lyrics found for this song."),
         Lyrics::Error(_) => status(track(), "Can't reach LRCLIB. Trying again soon."),
         Lyrics::Idle => status(track(), ""),
     }

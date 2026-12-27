@@ -7,16 +7,39 @@ use std::time::Duration;
 pub struct Line {
     pub time: Duration,
     pub text: String,
-    /// When the line ends, if known (Lyricsfile only).
+    /// When the line ends, if known.
     pub end: Option<Duration>,
-    /// Word timings, if known (Lyricsfile only). Word texts include their trailing space.
+    /// Word (or syllable) timings, if known. Word texts include their trailing space.
     pub words: Vec<Word>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Word {
     pub start: Duration,
+    /// When it has been sung. Guessed from the next word if the source doesn't say.
+    pub end: Duration,
     pub text: String,
+}
+
+/// Longest guessed word: a pause after a word isn't part of it.
+const WORD_GUESS_MAX: Duration = Duration::from_millis(1500);
+
+/// A word before missing ends are filled in: start, end if known, text.
+type RawWord = (Duration, Option<Duration>, String);
+
+/// Fill in missing word ends from the next word's start, or the line's end for the last.
+fn with_ends(raw: Vec<RawWord>, line_end: Option<Duration>) -> Vec<Word> {
+    let starts: Vec<Duration> = raw.iter().map(|w| w.0).collect();
+    raw.into_iter()
+        .enumerate()
+        .map(|(i, (start, end, text))| {
+            let end = end.unwrap_or_else(|| {
+                let limit = start + WORD_GUESS_MAX;
+                starts.get(i + 1).copied().or(line_end).unwrap_or(limit).min(limit)
+            });
+            Word { start, end: end.max(start), text }
+        })
+        .collect()
 }
 
 /// Parse an LRC document into lines sorted by timestamp.
@@ -42,23 +65,74 @@ pub fn parse(src: &str) -> Vec<Line> {
             // other metadata tags ([ar:], [ti:], ...) are ignored
         }
 
-        let text = rest.trim().to_string();
+        let (text, stamped) = split_word_stamps(rest.trim());
+        // Word stamps are absolute, so they only fit a line that is sung once.
+        let stamped = if times.len() == 1 { stamped } else { Vec::new() };
         for ms in times {
-            lines.push((ms, text.clone()));
+            lines.push((ms, text.clone(), stamped.clone()));
         }
     }
 
     // Positive offset means lyrics should appear earlier.
-    let mut out: Vec<Line> = lines
+    let at = |ms: i64| Duration::from_millis((ms - offset_ms).max(0) as u64);
+    lines.sort_by_key(|l| l.0);
+    let starts: Vec<i64> = lines.iter().map(|l| l.0).collect();
+    lines
         .into_iter()
-        .map(|(ms, text)| Line {
-            time: Duration::from_millis((ms - offset_ms).max(0) as u64),
-            text,
-            ..Default::default()
+        .enumerate()
+        .map(|(i, (ms, text, stamped))| {
+            let next = starts.get(i + 1).map(|n| at(*n));
+            let raw = stamped.into_iter().map(|(start, end, t)| (at(start), end.map(at), t)).collect();
+            Line { time: at(ms), text, end: None, words: with_ends(raw, next) }
         })
-        .collect();
-    out.sort_by_key(|l| l.time);
-    out
+        .collect()
+}
+
+/// Start and end in milliseconds, text.
+type StampedWord = (i64, Option<i64>, String);
+
+/// Take `<mm:ss.xx>` word stamps out of a line: its plain text, and its words.
+/// A stamp with nothing after it only ends the word before.
+fn split_word_stamps(text: &str) -> (String, Vec<StampedWord>) {
+    let mut plain = String::new();
+    let mut words: Vec<StampedWord> = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find('<') {
+        let stamp = rest[open + 1..]
+            .find('>')
+            .and_then(|len| Some((parse_timestamp(&rest[open + 1..open + 1 + len])?, open + len + 2)));
+        // A '<' that isn't a stamp is part of the lyrics.
+        let cut = if stamp.is_some() { open } else { open + 1 };
+        plain.push_str(&rest[..cut]);
+        if let Some(word) = words.last_mut() {
+            word.2.push_str(&rest[..cut]);
+        }
+        match stamp {
+            Some((ms, after)) => {
+                if let Some(word) = words.last_mut() {
+                    word.1 = Some(ms);
+                }
+                words.push((ms, None, String::new()));
+                rest = &rest[after..];
+            }
+            None => rest = &rest[cut..],
+        }
+    }
+    plain.push_str(rest);
+    if let Some(word) = words.last_mut() {
+        word.2.push_str(rest);
+    }
+    // Some files put the space after the stamp: move it to the end of the word before.
+    for i in 0..words.len() {
+        if words[i].2.starts_with(' ') {
+            words[i].2 = words[i].2.trim_start().to_string();
+            if i > 0 && !words[i - 1].2.ends_with(' ') {
+                words[i - 1].2.push(' ');
+            }
+        }
+    }
+    words.retain(|w| !w.2.trim().is_empty());
+    (plain.split_whitespace().collect::<Vec<_>>().join(" "), words)
 }
 
 /// `mm:ss`, `mm:ss.xx`, `mm:ss.xxx` (also `:` as fraction separator) → milliseconds.
@@ -108,6 +182,7 @@ struct LfWord {
     #[serde(default)]
     text: String,
     start_ms: u64,
+    end_ms: Option<u64>,
 }
 
 /// Parse LRCLIB's Lyricsfile YAML. Returns `None` unless it has word timings.
@@ -121,12 +196,11 @@ pub fn parse_lyricsfile(yaml: &str) -> Option<Vec<Line>> {
         .into_iter()
         .filter_map(|l| {
             let start = l.start_ms.or_else(|| l.words.first().map(|w| w.start_ms))?;
-            let mut words: Vec<Word> = l
-                .words
-                .into_iter()
-                .map(|w| Word { start: Duration::from_millis(w.start_ms), text: w.text })
-                .collect();
-            words.sort_by_key(|w| w.start);
+            let ms = Duration::from_millis;
+            let mut raw: Vec<RawWord> =
+                l.words.into_iter().map(|w| (ms(w.start_ms), w.end_ms.map(ms), w.text)).collect();
+            raw.sort_by_key(|w| w.0);
+            let words = with_ends(raw, l.end_ms.map(ms));
             let text = if l.text.trim().is_empty() {
                 words.iter().map(|w| w.text.as_str()).collect::<String>().trim().to_string()
             } else {
@@ -142,6 +216,150 @@ pub fn parse_lyricsfile(yaml: &str) -> Option<Vec<Line>> {
         .collect();
     lines.sort_by_key(|l| l.time);
     Some(lines)
+}
+
+/// Lyrics from a TTML document (the format Unison uses).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ttml {
+    pub lines: Vec<Line>,
+    /// Length of the song they were timed to.
+    pub duration: Option<Duration>,
+}
+
+/// What a TTML span holds.
+#[derive(Clone, Copy, PartialEq)]
+enum Role {
+    Main,
+    Backing,
+    /// Translations and romanizations.
+    Skip,
+}
+
+/// A TTML line being read.
+#[derive(Default)]
+struct TtmlLine {
+    time: Option<Duration>,
+    end: Option<Duration>,
+    main: Vec<RawWord>,
+    backing: Vec<RawWord>,
+    /// Text outside any timed word (line-timed files).
+    loose: String,
+}
+
+impl TtmlLine {
+    fn words(&mut self, role: Role) -> &mut Vec<RawWord> {
+        if role == Role::Backing { &mut self.backing } else { &mut self.main }
+    }
+
+    fn finish(self) -> Option<Line> {
+        let mut raw = self.main;
+        if let (Some(last), false) = (raw.last_mut(), self.backing.is_empty()) {
+            if !last.2.ends_with(' ') {
+                last.2.push(' ');
+            }
+        }
+        raw.extend(self.backing);
+        raw.retain(|w| !w.2.is_empty());
+        let time = self.time.or_else(|| raw.first().map(|w| w.0))?;
+        let text = if raw.is_empty() { self.loose } else { raw.iter().map(|w| w.2.as_str()).collect() };
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!text.is_empty()).then(|| Line { time, text, end: self.end, words: with_ends(raw, self.end) })
+    }
+}
+
+/// Parse TTML. Syllables stay separate words with no space between them; backing vocals
+/// go after the line's own words. `None` if it's malformed or has no timed lines.
+pub fn parse_ttml(xml: &str) -> Option<Ttml> {
+    use quick_xml::events::{BytesStart, Event};
+
+    let attr = |e: &BytesStart, name: &str| -> Option<String> {
+        let a = e.attributes().flatten().find(|a| a.key.as_ref() == name.as_bytes())?;
+        String::from_utf8(a.value.to_vec()).ok()
+    };
+    let time = |e: &BytesStart, name: &str| attr(e, name).and_then(|v| ttml_time(&v));
+
+    let mut reader = quick_xml::Reader::from_str(xml);
+    let mut duration = None;
+    let mut lines = Vec::new();
+    let mut line: Option<TtmlLine> = None;
+    // One entry per open <span>: its role, and whether it is a timed word.
+    let mut spans: Vec<(Role, bool)> = Vec::new();
+
+    loop {
+        let mut text: Option<String> = None;
+        match reader.read_event().ok()? {
+            Event::Eof => break,
+            Event::Start(e) => match e.local_name().as_ref() {
+                b"body" => duration = time(&e, "dur"),
+                b"p" => {
+                    spans.clear();
+                    line = Some(TtmlLine { time: time(&e, "begin"), end: time(&e, "end"), ..Default::default() });
+                }
+                b"span" => {
+                    let outer = spans.last().map_or(Role::Main, |s| s.0);
+                    let named = attr(&e, "ttm:role");
+                    let role = match named.as_deref() {
+                        _ if outer == Role::Skip => Role::Skip,
+                        Some("x-bg") => Role::Backing,
+                        Some(_) => Role::Skip,
+                        None => outer,
+                    };
+                    // The span around backing vocals can be timed too; its words are inside it.
+                    let start = time(&e, "begin").filter(|_| named.is_none() && role != Role::Skip);
+                    if let (Some(line), Some(start)) = (line.as_mut(), start) {
+                        line.words(role).push((start, time(&e, "end"), String::new()));
+                    }
+                    spans.push((role, start.is_some()));
+                }
+                _ => {}
+            },
+            Event::Empty(e) if e.local_name().as_ref() == b"br" => text = Some(" ".into()),
+            Event::End(e) => match e.local_name().as_ref() {
+                b"span" => {
+                    spans.pop();
+                }
+                b"p" => lines.extend(line.take().and_then(TtmlLine::finish)),
+                _ => {}
+            },
+            Event::Text(t) => text = Some(t.decode().ok()?.into_owned()),
+            Event::GeneralRef(r) => {
+                text = match r.resolve_char_ref().ok()? {
+                    Some(c) => Some(c.to_string()),
+                    None => quick_xml::escape::resolve_predefined_entity(&r.decode().ok()?).map(str::to_owned),
+                };
+            }
+            _ => {}
+        }
+
+        let (Some(text), Some(line)) = (text, line.as_mut()) else { continue };
+        let (role, in_word) = spans.last().copied().unwrap_or((Role::Main, false));
+        if role == Role::Skip {
+            continue;
+        }
+        let blank = text.trim().is_empty();
+        match line.words(role).last_mut() {
+            // Line breaks and indents in the file are just a space.
+            Some(word) if blank => {
+                if !word.2.ends_with(' ') {
+                    word.2.push(' ');
+                }
+            }
+            Some(word) if in_word => word.2.push_str(&text),
+            _ => line.loose.push_str(&text),
+        }
+    }
+
+    lines.sort_by_key(|l| l.time);
+    (!lines.is_empty()).then_some(Ttml { lines, duration })
+}
+
+/// `h:mm:ss.fff`, `m:ss.fff` or `ss.fff`, with or without a trailing `s`.
+fn ttml_time(v: &str) -> Option<Duration> {
+    let mut secs = 0.0f64;
+    for part in v.trim().trim_end_matches('s').split(':') {
+        secs = secs * 60.0 + part.parse::<f64>().ok()?;
+    }
+    (0.0..1e6).contains(&secs).then(|| Duration::from_millis((secs * 1000.0).round() as u64))
 }
 
 /// A row in the lyrics view: a lyric line, or an instrumental break shown as dots.
@@ -271,7 +489,7 @@ lines:
         assert_eq!(l[0].time, ms(12_030));
         assert_eq!(l[0].end, Some(ms(16_310)));
         assert_eq!(l[0].words.len(), 4);
-        assert_eq!(l[0].words[1], Word { start: ms(13_822), text: "feel ".into() });
+        assert_eq!(l[0].words[1], Word { start: ms(13_822), end: ms(14_241), text: "feel ".into() });
         // Missing end_ms is fine; quotes inside words survive.
         assert_eq!(l[1].end, None);
         assert_eq!(l[1].words[1].text, "stomach's ");
@@ -317,12 +535,65 @@ lines:
             time: ms(t),
             text: "w".into(),
             end: Some(ms(end)),
-            words: vec![Word { start: ms(t), text: "w".into() }],
+            words: vec![Word { start: ms(t), end: ms(end), text: "w".into() }],
         };
         // 1 s pause: no gap. 10 s pause: gap from the line's end.
         let r = rows(&[line(1000, 2000), line(3000, 5000), line(15_000, 16_000)]);
         assert_eq!(r.len(), 4);
         assert_eq!(r[2], (ms(5000), Row::Gap { start: ms(5000), end: ms(15_000) }));
         assert!((gap_progress(ms(5000), ms(15_000), ms(10_000)) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn guessed_word_ends() {
+        let l = parse_lyricsfile(SAMPLE).unwrap();
+        // From the next word, but never through a long pause.
+        assert_eq!(l[0].words[1].end, ms(14_241));
+        assert_eq!(l[0].words[0].end, ms(12_030 + 1500));
+        // The last word runs to the line's end, with the same cap.
+        assert_eq!(l[0].words[3].end, ms(14_489 + 1500));
+    }
+
+    #[test]
+    fn parses_word_stamps() {
+        let l = parse("[00:01.00]<00:01.00>Hi <00:01.50>there<00:02.00>\n[00:05.00] <00:05.00> a <00:05.20> b");
+        assert_eq!(l[0].text, "Hi there");
+        assert_eq!(l[0].words[0], Word { start: ms(1000), end: ms(1500), text: "Hi ".into() });
+        assert_eq!(l[0].words[1], Word { start: ms(1500), end: ms(2000), text: "there".into() });
+        assert_eq!(l[1].text, "a b");
+        assert_eq!(l[1].words.iter().map(|w| w.text.as_str()).collect::<String>(), "a b");
+        // Not a stamp: part of the lyrics.
+        let l = parse("[00:01.00]I <3 you");
+        assert_eq!((l[0].text.as_str(), l[0].words.len()), ("I <3 you", 0));
+    }
+
+    #[test]
+    fn parses_ttml_words_and_syllables() {
+        let xml = r#"<tt xmlns:ttm="x"><head><metadata><ttm:title>no</ttm:title></metadata></head><body dur="4:57.101"><div>
+          <p begin="0:14.049" end="0:17.986"><span begin="0:14.049" end="0:14.238">pret</span><span begin="0:14.238" end="0:14.441">ty</span> <span begin="0:14.441" end="0:17.9">R&amp;B</span></p>
+          <p begin="1:00" end="1:02">Just a line</p>
+        </div></body></tt>"#;
+        let t = parse_ttml(xml).unwrap();
+        assert_eq!(t.duration, Some(ms(297_101)));
+        assert_eq!(t.lines[0].text, "pretty R&B");
+        assert_eq!(t.lines[0].words[1], Word { start: ms(14_238), end: ms(14_441), text: "ty ".into() });
+        assert_eq!((t.lines[1].time, t.lines[1].text.as_str()), (ms(60_000), "Just a line"));
+        assert!(t.lines[1].words.is_empty());
+    }
+
+    #[test]
+    fn ttml_keeps_backing_vocals_and_skips_translations() {
+        let xml = r#"<tt><body><p begin="1.0" end="4.0"><span begin="1.0" end="2.0">Go</span><span ttm:role="x-bg" begin="1.5" end="3.0"><span begin="1.5" end="2.5">(oh</span> <span begin="2.5" end="3.0">no)</span></span><span ttm:role="x-translation">Geh</span></p></body></tt>"#;
+        let t = parse_ttml(xml).unwrap();
+        assert_eq!(t.lines[0].text, "Go (oh no)");
+        assert_eq!(t.lines[0].words.len(), 3);
+        assert_eq!(t.lines[0].words[1].start, ms(1500));
+    }
+
+    #[test]
+    fn bad_ttml_is_none() {
+        for bad in ["", "hello", "<tt><body></body></tt>", "<tt><body><p begin='1.0'>x</div>"] {
+            assert_eq!(parse_ttml(bad), None, "{bad}");
+        }
     }
 }

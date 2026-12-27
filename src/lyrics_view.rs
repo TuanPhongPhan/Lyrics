@@ -1,43 +1,68 @@
 //! Full-mode lyrics: the scrolling synced list, plain lyrics, and the empty states.
 
+use crate::karaoke::{self, Clock, Edges, Look};
 use crate::lrc;
 use crate::media::NowPlaying;
+use crate::scroll::Scroller;
 use crate::theme::{self, Palette, lerp_color};
 use crate::worker::{Command, Lyrics};
 use eframe::egui::{
-    self, Align, Color32, CursorIcon, FontId, Label, Margin, RichText, Sense,
+    self, Color32, CursorIcon, FontId, Galley, Label, Margin, Painter, RichText, Sense, WidgetInfo, WidgetType,
     scroll_area::ScrollBarVisibility,
-    style::ScrollAnimation,
     text::{LayoutJob, TextFormat},
 };
+use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 const MANUAL_SCROLL_HOLD: Duration = Duration::from_secs(4);
 const SIDE: i8 = 22;
-/// Every synced line uses one size; only its brightness changes.
-const LINE_SIZE: f32 = 22.0;
-/// Space between lyric lines; clearly bigger than the spacing inside a wrapped line.
-const LINE_GAP: f32 = 26.0;
+/// Space between lyric lines, in font sizes; clearly bigger than the spacing inside a wrapped line.
+const LINE_GAP: f32 = 1.18;
 /// Row height for wrapped lines, as a multiple of the font size.
 const LINE_HEIGHT: f32 = 1.3;
 /// Seconds for a line to fade up to full brightness (or back down).
 const FADE: f32 = 0.3;
 const TOP_PAD: f32 = 16.0;
-/// Seconds for a word to brighten once it's sung.
-const WORD_FADE: f32 = 0.15;
-const DOT_RADIUS: f32 = 4.5;
-const DOT_SPACING: f32 = 18.0;
-/// How far below centre the reading position target extends, as a share of the view height.
-const READING_SHIFT: f32 = 0.3;
+/// The list starts moving this long before the next line is sung.
+const SCROLL_LEAD: Duration = Duration::from_millis(300);
+/// Gap dots, in font sizes.
+const DOT_RADIUS: f32 = 0.2;
+const DOT_SPACING: f32 = 0.82;
+/// Where the current line rests, as a share of the view height.
+const READING_AT: f32 = 0.32;
+
+/// How the synced list is set, which depends on the window's shape.
+#[derive(Clone, Copy)]
+pub struct Setting {
+    pub font_size: f32,
+    /// Start the first line at the reading position instead of at the top.
+    pub start_low: bool,
+    /// Height over which lines fade out at the top and bottom.
+    pub fade: f32,
+}
+
+impl Setting {
+    pub const NARROW: Self = Self { font_size: 22.0, start_low: false, fade: 36.0 };
+
+    /// Large lyrics beside a large cover, in a column this big.
+    pub fn wide(column: egui::Vec2) -> Self {
+        Self { font_size: (column.x / 14.0).clamp(28.0, 46.0).round(), start_low: true, fade: column.y * 0.14 }
+    }
+}
 
 #[derive(Default)]
 pub struct LyricsView {
     /// Row that was current last frame.
     last_line: Option<usize>,
     manual_scroll_at: Option<Instant>,
-    /// Scroll to the current line on the next frame.
+    /// Go back to the current line on the next frame.
     recenter: bool,
+    /// False until the list has been placed once.
+    placed: bool,
+    scroller: Scroller,
+    clock: Clock,
+    last_frame: Option<f64>,
 }
 
 /// What the user asked for from inside the view.
@@ -49,15 +74,17 @@ pub enum ViewAction {
 impl LyricsView {
     /// Forget scroll state, e.g. on a track change or new lyrics.
     pub fn reset(&mut self) {
-        *self = Self { recenter: true, ..Default::default() };
+        *self = Self::default();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
         lyrics: &Lyrics,
         now: Option<&NowPlaying>,
         offset_ms: i64,
+        setting: Setting,
         p: &Palette,
         commands: &Sender<Command>,
     ) -> ViewAction {
@@ -75,7 +102,7 @@ impl LyricsView {
             }
             Lyrics::Instrumental => message(ui, p, "No words in this one.", "Enjoy the music."),
             Lyrics::NotFound => {
-                message(ui, p, "LRCLIB has no lyrics for this song.", "Search for it by hand to pick the right match.");
+                message(ui, p, "No lyrics found for this song.", "Search LRCLIB by hand to pick the right match.");
                 padded(ui, |ui| {
                     if ui.button(RichText::new("Search by hand").size(15.0)).clicked() {
                         action = ViewAction::OpenSearch;
@@ -107,10 +134,14 @@ impl LyricsView {
                     });
             }
             Lyrics::Synced(lines) => {
-                let pos = shift(now.map(|n| n.position_now()).unwrap_or_default(), offset_ms);
                 let playing = now.is_some_and(|n| n.playing);
+                let time = ui.input(|i| i.time);
+                let dt = time - self.last_frame.replace(time).unwrap_or(time);
+                let reported = now.map(|n| n.position_now()).unwrap_or_default();
+                let shown = self.clock.step(reported.as_secs_f64(), dt, playing);
+                let pos = shift(Duration::from_secs_f64(shown.max(0.0)), offset_ms);
                 let can_seek = now.is_some_and(|n| n.can_seek);
-                self.synced(ui, lines, pos, playing, can_seek, offset_ms, p, commands);
+                self.synced(ui, lines, pos, playing, can_seek, offset_ms, setting, p, commands);
             }
         }
         action
@@ -125,185 +156,189 @@ impl LyricsView {
         playing: bool,
         can_seek: bool,
         offset_ms: i64,
+        setting: Setting,
         p: &Palette,
         commands: &Sender<Command>,
     ) {
         let rows = lrc::rows(lines);
         let current = lrc::current_row(&rows, pos);
 
-        // Pause auto-follow for a moment when the user scrolls by hand.
-        let scrolled = ui.input(|i| i.smooth_scroll_delta.y != 0.0);
-        if scrolled && ui.rect_contains_pointer(ui.max_rect()) {
+        let ctx = ui.ctx().clone();
+        let time = ui.input(|i| i.time);
+        let area = ui.available_rect_before_wrap();
+        let painter = ui.painter_at(area);
+        let size = setting.font_size;
+        let width = (area.width() - 2.0 * SIDE as f32).max(40.0);
+
+        // Where each row goes, measured from the top of the list.
+        let galleys: Vec<Option<Arc<Galley>>> = rows
+            .iter()
+            .map(|(_, row)| match *row {
+                lrc::Row::Line(i) => Some(painter.layout_job(line_job(&lines[i], size, width))),
+                lrc::Row::Gap { .. } => None,
+            })
+            .collect();
+        let rest_at = (area.height() * READING_AT).round();
+        let mut y = if setting.start_low { rest_at } else { TOP_PAD };
+        let tops: Vec<f32> = galleys
+            .iter()
+            .map(|g| {
+                let top = y;
+                y += g.as_ref().map_or(size * LINE_HEIGHT, |g| g.size().y) + size * LINE_GAP;
+                top
+            })
+            .collect();
+        // Early lines stay at the top instead of scrolling to the reading position.
+        let max_scroll = tops.last().map_or(0.0, |t| t - rest_at).max(0.0);
+        let lead = lrc::current_row(&rows, pos + SCROLL_LEAD);
+        let target = lead.map_or(0.0, |r| (tops[r] - rest_at).clamp(0.0, max_scroll)).round();
+
+        // Scroll by wheel, touchpad or dragging; that pauses auto-follow for a moment.
+        let drag = ui.interact(area, ui.id().with("lyrics-drag"), Sense::drag());
+        let mut by = drag.drag_delta().y;
+        if ui.rect_contains_pointer(area) {
+            by += ui.input(|i| i.smooth_scroll_delta.y);
+        }
+        if by != 0.0 {
             self.manual_scroll_at = Some(Instant::now());
+            let at = self.scroller.offset(lead.unwrap_or(0), time);
+            self.scroller.snap((at - by).clamp(0.0, max_scroll));
         }
         if let Some(t) = self.manual_scroll_at {
             if t.elapsed() > MANUAL_SCROLL_HOLD {
                 self.manual_scroll_at = None;
                 self.recenter = true;
             } else {
-                ui.ctx().request_repaint_after(MANUAL_SCROLL_HOLD - t.elapsed());
+                ctx.request_repaint_after(MANUAL_SCROLL_HOLD - t.elapsed());
             }
         }
-        if current != self.last_line {
+        if lead != self.last_line {
             self.recenter = true;
-            self.last_line = current;
+            self.last_line = lead;
         }
-        let follow = self.manual_scroll_at.is_none();
+        if self.manual_scroll_at.is_none() {
+            if !self.placed {
+                self.scroller.snap(target);
+            } else if self.recenter {
+                self.scroller.go(target, lead.unwrap_or(0), rows.len(), time);
+            } else if self.scroller.target() != target {
+                self.scroller.retarget(target); // the window was resized
+            }
+            self.placed = true;
+            self.recenter = false;
+        }
 
-        let view_h = ui.available_height();
-        // Room below the last line so it can still reach the reading position.
-        let bottom_pad = (view_h * 0.6).max(40.0);
-        let width = ui.available_width() - 2.0 * SIDE as f32;
-        let area = ui.max_rect();
-        let out = egui::ScrollArea::vertical()
-            .auto_shrink(false)
-            .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
-            .show(ui, |ui| {
-                padded(ui, |ui| {
-                    ui.set_max_width(width);
-                    // Small top gap: early lines stay at the top instead of being centred.
-                    ui.add_space(TOP_PAD);
-                    for (r, (_, row)) in rows.iter().enumerate() {
-                        let is_current = Some(r) == current;
-                        // The current row fades up; the previous one fades back down.
-                        let lit = ui.ctx().animate_value_with_time(
-                            ui.id().with(("lit", r)),
-                            if is_current { 1.0 } else { 0.0 },
-                            FADE,
-                        );
-                        let rest = if current.is_some_and(|c| r < c) { p.ink_sung } else { p.ink_next };
-
-                        let resp = match *row {
-                            lrc::Row::Line(i) => {
-                                let line = &lines[i];
-                                // Hover state from last frame, so the tint is known before drawing.
-                                let id = ui.id().with(("line", r));
-                                let hovered = can_seek && ui.ctx().read_response(id).is_some_and(|r| r.hovered());
-                                let base = lerp_color(rest, p.ink, lit);
-                                let color = if hovered { lerp_color(base, p.ink, 0.6) } else { base };
-
-                                let label = if is_current && !line.words.is_empty() {
-                                    Label::new(word_job(&line.words, pos, rest, p))
-                                } else {
-                                    Label::new(lyric_text(&line.text).color(color))
-                                };
-                                let rect = ui.add(label.wrap().selectable(false)).rect;
-                                let sense = if can_seek { Sense::click() } else { Sense::hover() };
-                                let mut resp = ui.interact(rect, id, sense);
-                                if can_seek {
-                                    resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                                    if resp.clicked() {
-                                        let target = shift_back(line.time, offset_ms);
-                                        let _ = commands.send(Command::Seek(target));
-                                        self.manual_scroll_at = None;
-                                        self.recenter = true;
-                                    }
-                                }
-                                resp
-                            }
-                            lrc::Row::Gap { start, end } => {
-                                let progress = if is_current { lrc::gap_progress(start, end, pos) } else { 0.0 };
-                                let left = end.saturating_sub(pos).as_secs_f32();
-                                if is_current && playing {
-                                    ui.ctx().request_repaint(); // breathing animation
-                                }
-                                gap_dots(ui, width, progress, lit, left, p)
-                            }
-                        };
-                        ui.add_space(LINE_GAP);
-
-                        if is_current && follow && self.recenter {
-                            self.recenter = false;
-                            // Centre a rect that extends below the row, so the row
-                            // itself rests about a third of the way down.
-                            let mut target = resp.rect;
-                            target.max.y += view_h * READING_SHIFT;
-                            ui.scroll_to_rect_animation(
-                                target,
-                                Some(Align::Center),
-                                ScrollAnimation::new(900.0, egui::Rangef::new(0.35, 0.45)),
-                            );
-                        }
-                    }
-                    ui.add_space(bottom_pad);
-                });
-            });
         // No top fade at the very top, so the first line isn't dimmed.
-        fade_edges(ui, area, p, out.state.offset.y > 1.0);
+        let scrolled = (self.scroller.offset(0, time) / setting.fade).clamp(0.0, 1.0);
+        let edges = Edges { y: area.y_range(), top: setting.fade * scrolled, bottom: setting.fade };
+
+        for (r, (start, row)) in rows.iter().enumerate() {
+            let is_current = Some(r) == current;
+            // The current row fades up; the previous one fades back down.
+            let lit =
+                ctx.animate_value_with_time(ui.id().with(("lit", r)), if is_current { 1.0 } else { 0.0 }, FADE);
+            let at = egui::pos2(area.left() + SIDE as f32, area.top() + tops[r] - self.scroller.offset(r, time));
+            let height = galleys[r].as_ref().map_or(size * LINE_HEIGHT, |g| g.size().y);
+            if at.y > area.bottom() || at.y + height < area.top() {
+                continue;
+            }
+            let rest = if current.is_some_and(|c| r < c) { p.ink_sung } else { p.ink_next };
+
+            match (*row, &galleys[r]) {
+                (lrc::Row::Line(i), Some(galley)) => {
+                    let line = &lines[i];
+                    let rect = karaoke::bounds(galley, at).intersect(area);
+                    let sense = if can_seek { Sense::click() } else { Sense::hover() };
+                    let resp = ui.interact(rect, ui.id().with(("line", r)), sense);
+                    let kind = if can_seek { WidgetType::Button } else { WidgetType::Label };
+                    resp.widget_info(|| WidgetInfo::labeled(kind, true, &line.text));
+                    let hovered = can_seek && resp.hovered();
+                    if hovered {
+                        ctx.set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
+                        let _ = commands.send(Command::Seek(shift_back(line.time, offset_ms)));
+                        self.manual_scroll_at = None;
+                        self.recenter = true;
+                    }
+                    let look = Look {
+                        size,
+                        rest: if hovered { lerp_color(rest, p.ink, 0.6) } else { rest },
+                        ink: p.ink,
+                        lit,
+                        pos,
+                        start: *start,
+                        edges,
+                    };
+                    karaoke::paint(&painter, galley, &line.words, at, &look);
+                }
+                (lrc::Row::Gap { start, end }, _) => {
+                    let dots = Dots {
+                        progress: if is_current { lrc::gap_progress(start, end, pos) } else { 0.0 },
+                        secs_left: end.saturating_sub(pos).as_secs_f32(),
+                        lit,
+                        size,
+                        alpha: edges.alpha(at.y + height / 2.0),
+                    };
+                    dots.paint(&painter, egui::pos2(at.x, at.y + height / 2.0), time as f32, p);
+                }
+                _ => {}
+            }
+        }
+
+        // Every frame counts while words sweep, dots breathe or lines move.
+        let sweeping = current.is_some_and(|r| match rows[r].1 {
+            lrc::Row::Line(i) => !lines[i].words.is_empty(),
+            lrc::Row::Gap { .. } => true,
+        });
+        if (playing && sweeping) || self.scroller.moving(time) {
+            ctx.request_repaint();
+        }
     }
 }
 
-/// A lyric line in the list's font.
-fn lyric_text(text: &str) -> RichText {
-    RichText::new(text)
-        .font(FontId::new(LINE_SIZE, theme::bold_family()))
-        .line_height(Some(LINE_SIZE * LINE_HEIGHT))
-}
-
-/// The current line with word timings: each word brightens as it's sung.
-fn word_job(words: &[lrc::Word], pos: Duration, rest: Color32, p: &Palette) -> LayoutJob {
-    let mut job = LayoutJob::default();
-    for w in words {
-        let sung = (pos.saturating_sub(w.start).as_secs_f32() / WORD_FADE).clamp(0.0, 1.0);
-        let sung = if pos < w.start { 0.0 } else { sung };
-        let format = TextFormat {
-            font_id: FontId::new(LINE_SIZE, theme::bold_family()),
-            line_height: Some(LINE_SIZE * LINE_HEIGHT),
-            color: lerp_color(rest, p.ink, sung),
-            ..Default::default()
-        };
-        job.append(&w.text, 0.0, format);
-    }
+/// A lyric line in the list's font. Colours are added when it's painted.
+fn line_job(line: &lrc::Line, size: f32, width: f32) -> LayoutJob {
+    let text = if line.words.is_empty() {
+        line.text.clone()
+    } else {
+        line.words.iter().map(|w| w.text.as_str()).collect()
+    };
+    let format = TextFormat {
+        font_id: FontId::new(size, theme::bold_family()),
+        line_height: Some(size * LINE_HEIGHT),
+        color: Color32::WHITE,
+        ..Default::default()
+    };
+    let mut job = LayoutJob::single_section(text, format);
+    job.wrap.max_width = width;
     job
 }
 
 /// Three dots for an instrumental break. While current they fill up one by one
 /// with the break's progress and gently breathe; they fade out just before the
 /// next line. The row is as tall as a lyric line, so nothing reflows.
-fn gap_dots(ui: &mut egui::Ui, width: f32, progress: f32, lit: f32, secs_left: f32, p: &Palette) -> egui::Response {
-    let height = LINE_SIZE * LINE_HEIGHT;
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
-    let time = ui.input(|i| i.time) as f32;
-    let breathe = 1.0 + 0.08 * lit * (time * 2.5).sin();
-    let fade_out = if lit > 0.0 { (secs_left / 0.3).clamp(0.0, 1.0) } else { 1.0 };
-    let radius = DOT_RADIUS * breathe;
-    for k in 0..3 {
-        let fill = (progress * 3.0 - k as f32).clamp(0.0, 1.0);
-        let on = lerp_color(p.ink_next, p.ink, fill);
-        let color = lerp_color(p.ink_sung, on, lit).gamma_multiply(fade_out);
-        let center = egui::pos2(rect.left() + DOT_RADIUS + k as f32 * DOT_SPACING, rect.center().y);
-        ui.painter().circle_filled(center, radius, color);
-    }
-    resp
+struct Dots {
+    progress: f32,
+    secs_left: f32,
+    lit: f32,
+    size: f32,
+    alpha: f32,
 }
 
-/// Soften where lines scroll under the header and off the bottom.
-fn fade_edges(ui: &egui::Ui, area: egui::Rect, p: &Palette, top: bool) {
-    const H: f32 = 36.0;
-    let screen = ui.ctx().content_rect();
-    // Background colour at a given y, matching the window gradient.
-    let bg_at = |y: f32| {
-        let t = ((y - screen.top()) / screen.height().max(1.0)).clamp(0.0, 1.0);
-        lerp_color(p.bg_top, p.bg_bottom, t)
-    };
-    let clear = |c: Color32| Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 0);
-    let band = |top: f32, solid_at_top: bool| {
-        let rect = egui::Rect::from_x_y_ranges(area.x_range(), top..=top + H);
-        let (a, b) = (bg_at(rect.top()), bg_at(rect.bottom()));
-        let (ca, cb) = if solid_at_top { (a, clear(b)) } else { (clear(a), b) };
-        let mut mesh = egui::Mesh::default();
-        mesh.colored_vertex(rect.left_top(), ca);
-        mesh.colored_vertex(rect.right_top(), ca);
-        mesh.colored_vertex(rect.left_bottom(), cb);
-        mesh.colored_vertex(rect.right_bottom(), cb);
-        mesh.add_triangle(0, 1, 2);
-        mesh.add_triangle(1, 3, 2);
-        ui.painter().add(egui::Shape::mesh(mesh));
-    };
-    if top {
-        band(area.top(), true);
+impl Dots {
+    fn paint(&self, painter: &Painter, left: egui::Pos2, time: f32, p: &Palette) {
+        let breathe = 1.0 + 0.08 * self.lit * (time * 2.5).sin();
+        let fade_out = if self.lit > 0.0 { (self.secs_left / 0.3).clamp(0.0, 1.0) } else { 1.0 };
+        let radius = DOT_RADIUS * self.size;
+        for k in 0..3 {
+            let fill = (self.progress * 3.0 - k as f32).clamp(0.0, 1.0);
+            let on = lerp_color(p.ink_next, p.ink, fill);
+            let color = lerp_color(p.ink_sung, on, self.lit).gamma_multiply(fade_out * self.alpha);
+            let center = left + egui::vec2(radius + k as f32 * DOT_SPACING * self.size, 0.0);
+            painter.circle_filled(center, radius * breathe, color);
+        }
     }
-    band(area.bottom() - H, false);
 }
 
 /// Left-aligned block with the window's side margins.

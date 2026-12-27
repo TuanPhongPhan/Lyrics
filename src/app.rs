@@ -1,6 +1,7 @@
 //! The window: background, header, hover controls, settings, and mode switching.
 
-use crate::lyrics_view::{LyricsView, ViewAction};
+use crate::backdrop::Backdrop;
+use crate::lyrics_view::{LyricsView, Setting, ViewAction};
 use crate::media::NowPlaying;
 use crate::mini::{self, MiniAction};
 use crate::search::SearchPanel;
@@ -19,8 +20,14 @@ use std::time::Duration;
 
 const PALETTE_FADE: f64 = 0.6;
 const CONTROLS_IDLE: f32 = 2.0;
-pub const DEFAULT_SIZE: [f32; 2] = [400.0, 520.0];
+pub const DEFAULT_SIZE: [f32; 2] = [1196.0, 665.0];
 const OFFSET_STEP: i64 = 250;
+/// Smallest window that gets the wide layout: large cover left, large lyrics right.
+const WIDE_MIN: Vec2 = Vec2::new(760.0, 400.0);
+
+fn is_wide(window: Vec2) -> bool {
+    window.x >= WIDE_MIN.x && window.y >= WIDE_MIN.y
+}
 
 /// Saved between runs.
 #[derive(Serialize, Deserialize, Clone)]
@@ -54,6 +61,8 @@ struct Snapshot {
     matched: Option<String>,
     media_error: Option<String>,
     cover: Option<Arc<egui::ColorImage>>,
+    cover_large: Option<Arc<egui::ColorImage>>,
+    backdrop: Option<Arc<egui::ColorImage>>,
     cover_version: u64,
     palette: Palette,
 }
@@ -72,6 +81,8 @@ pub struct LyricsApp {
     visuals_for: Option<Palette>,
 
     cover_tex: Option<TextureHandle>,
+    cover_large_tex: Option<TextureHandle>,
+    backdrop: Backdrop,
     cover_version: u64,
 
     view: LyricsView,
@@ -109,6 +120,8 @@ impl LyricsApp {
             shown: dusk,
             visuals_for: None,
             cover_tex: None,
+            cover_large_tex: None,
+            backdrop: Backdrop::default(),
             cover_version: u64::MAX,
             view: LyricsView::default(),
             search: SearchPanel::new(),
@@ -129,6 +142,8 @@ impl LyricsApp {
             matched: s.matched.clone(),
             media_error: s.media_error.clone(),
             cover: s.cover.clone(),
+            cover_large: s.cover_large.clone(),
+            backdrop: s.backdrop.clone(),
             cover_version: s.cover_version,
             palette: s.palette,
         }
@@ -157,10 +172,12 @@ impl LyricsApp {
     fn update_cover(&mut self, ctx: &egui::Context, snap: &Snapshot) {
         if snap.cover_version != self.cover_version {
             self.cover_version = snap.cover_version;
-            self.cover_tex = snap
-                .cover
-                .as_ref()
-                .map(|img| ctx.load_texture("cover", (**img).clone(), TextureOptions::LINEAR));
+            let load = |name: &str, image: &Option<Arc<egui::ColorImage>>| {
+                image.as_ref().map(|img| ctx.load_texture(name, (**img).clone(), TextureOptions::LINEAR))
+            };
+            self.cover_tex = load("cover", &snap.cover);
+            self.cover_large_tex = load("cover-large", &snap.cover_large);
+            self.backdrop.set(ctx, snap.backdrop.as_ref());
         }
     }
 
@@ -318,13 +335,16 @@ impl eframe::App for LyricsApp {
                     }
                 }
             }
+            let playing = snap.now.as_ref().is_some_and(|n| n.playing);
             paint_gradient(ui, &p);
+            self.backdrop.paint(&ctx, ctx.input(|i| i.unstable_dt) as f64, playing);
             self.full(ui, &snap, &p);
         }
 
-        // Keep the highlight moving while music plays.
+        // Keep the highlight and the background moving while music plays.
         if snap.now.as_ref().is_some_and(|n| n.playing) {
-            ctx.request_repaint_after(Duration::from_millis(80));
+            let drifting = !self.settings.mini && snap.backdrop.is_some();
+            ctx.request_repaint_after(Duration::from_millis(if drifting { 33 } else { 80 }));
         }
     }
 
@@ -342,16 +362,34 @@ impl LyricsApp {
     fn full(&mut self, ui: &mut egui::Ui, snap: &Snapshot, p: &Palette) {
         let ctx = ui.ctx().clone();
 
-        // ---- header: cover, title, artist, progress ----
-        egui::Panel::top("header")
-            .frame(egui::Frame::NONE.inner_margin(Margin { left: 20, right: 20, top: 16, bottom: 0 }))
-            .show(ui, |ui| {
-                header(ui, snap, p, self.cover_tex.as_ref());
-                ui.add_space(14.0);
-                progress_line(ui, snap.now.as_ref(), p);
+        let window = ui.max_rect();
+        if is_wide(window.size()) {
+            let split = window.left() + (window.width() * 0.43).round();
+            let line = window.bottom() - 3.0;
+            let left = egui::Rect::from_x_y_ranges(window.left()..=split, window.top()..=line);
+            let right = egui::Rect::from_x_y_ranges(split..=window.right() - 24.0, window.top()..=line);
+            song_panel(ui, left, snap, p, self.cover_large_tex.as_ref());
+            ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
+                self.lyrics_panels(ui, snap, p, Setting::wide(right.size()));
             });
+            let bar = egui::Rect::from_x_y_ranges(window.x_range(), line..=window.bottom());
+            paint_progress(ui, bar, snap.now.as_ref(), p);
+        } else {
+            egui::Panel::top("header")
+                .frame(egui::Frame::NONE.inner_margin(Margin { left: 20, right: 20, top: 16, bottom: 0 }))
+                .show(ui, |ui| {
+                    header(ui, snap, p, self.cover_tex.as_ref());
+                    ui.add_space(14.0);
+                    progress_line(ui, snap.now.as_ref(), p);
+                });
+            self.lyrics_panels(ui, snap, p, Setting::NARROW);
+        }
 
-        // ---- manual search ----
+        self.controls(&ctx, snap, p);
+    }
+
+    /// The manual search, when open, above the lyrics.
+    fn lyrics_panels(&mut self, ui: &mut egui::Ui, snap: &Snapshot, p: &Palette, setting: Setting) {
         if self.search.open {
             egui::Panel::top("search")
                 .frame(egui::Frame::NONE.inner_margin(Margin::symmetric(20, 10)))
@@ -362,7 +400,6 @@ impl LyricsApp {
                 });
         }
 
-        // ---- lyrics ----
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
@@ -378,6 +415,7 @@ impl LyricsApp {
                     &snap.lyrics,
                     snap.now.as_ref(),
                     self.offset(snap.now.as_ref()),
+                    setting,
                     p,
                     &self.commands,
                 );
@@ -387,8 +425,6 @@ impl LyricsApp {
                     }
                 }
             });
-
-        self.controls(&ctx, snap, p);
     }
 
     /// Floating control pill, bottom right. Fades in while the pointer moves over the window.
@@ -507,6 +543,51 @@ impl LyricsApp {
     }
 }
 
+/// Title and artist to show, whether or not something plays.
+fn names(snap: &Snapshot) -> (&str, &str) {
+    match &snap.now {
+        Some(np) => (&np.title, &np.artist),
+        None => ("Nothing playing", ""),
+    }
+}
+
+/// Stands in for a missing cover.
+fn blank_cover(ui: &egui::Ui, rect: egui::Rect, p: &Palette) {
+    let fill = Color32::from_rgba_unmultiplied(p.ink.r(), p.ink.g(), p.ink.b(), 18);
+    ui.painter().rect_filled(rect, 8, fill);
+    let font = FontId::proportional(rect.width() * 0.43);
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, "♪", font, p.ink_sung);
+}
+
+/// Wide layout, left side: a large cover with the title and artist under it.
+fn song_panel(ui: &mut egui::Ui, area: egui::Rect, snap: &Snapshot, p: &Palette, cover: Option<&TextureHandle>) {
+    const TEXT: f32 = 84.0;
+    let margin = (area.width() * 0.13).max(32.0);
+    let side = (area.width() - margin * 1.6).min(area.height() - TEXT - 64.0).clamp(160.0, 620.0).round();
+    let left = area.left() + margin;
+    let top = (area.center().y - (side + TEXT) / 2.0).round();
+    let rect = egui::Rect::from_min_size(egui::pos2(left, top), Vec2::splat(side));
+    match cover {
+        Some(tex) => {
+            let shadow = egui::Shadow { offset: [0, 12], blur: 48, spread: 0, color: Color32::from_black_alpha(120) };
+            ui.painter().add(shadow.as_shape(rect, 12));
+            mini::cover_image(tex, side).corner_radius(12).paint_at(ui, rect);
+        }
+        None => blank_cover(ui, rect, p),
+    }
+
+    let (title, artist) = names(snap);
+    let text = egui::Rect::from_min_max(egui::pos2(left, rect.bottom() + 20.0), egui::pos2(left + side, area.bottom()));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(text), |ui| {
+        let title = RichText::new(title).font(FontId::new(27.0, theme::title_family())).color(p.ink);
+        let resp = ui.add(Label::new(title).truncate().selectable(false));
+        if let Some(m) = &snap.matched {
+            resp.on_hover_text(format!("Lyrics from {m}"));
+        }
+        ui.add(Label::new(RichText::new(artist).size(17.0).color(p.ink_soft)).truncate().selectable(false));
+    });
+}
+
 fn header(ui: &mut egui::Ui, snap: &Snapshot, p: &Palette, cover: Option<&TextureHandle>) {
     ui.horizontal(|ui| {
         let size = Vec2::splat(56.0);
@@ -516,25 +597,20 @@ fn header(ui: &mut egui::Ui, snap: &Snapshot, p: &Palette, cover: Option<&Textur
             }
             None => {
                 let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                let fill = Color32::from_rgba_unmultiplied(p.ink.r(), p.ink.g(), p.ink.b(), 18);
-                ui.painter().rect_filled(rect, 8, fill);
-                ui.painter().text(rect.center(), Align2::CENTER_CENTER, "♪", FontId::proportional(24.0), p.ink_sung);
+                blank_cover(ui, rect, p);
             }
         }
         ui.add_space(6.0);
         ui.vertical(|ui| {
             ui.add_space(4.0);
-            let (title, artist) = match &snap.now {
-                Some(np) => (np.title.as_str(), np.artist.as_str()),
-                None => ("Nothing playing", ""),
-            };
+            let (title, artist) = names(snap);
             let title_resp = ui.add(
                 Label::new(RichText::new(title).font(FontId::new(20.0, theme::title_family())).color(p.ink))
                     .truncate()
                     .selectable(false),
             );
             if let Some(m) = &snap.matched {
-                title_resp.on_hover_text(format!("Lyrics from LRCLIB: {m}"));
+                title_resp.on_hover_text(format!("Lyrics from {m}"));
             }
             ui.horizontal(|ui| {
                 ui.add(Label::new(RichText::new(artist).size(14.0).color(p.ink_soft)).truncate().selectable(false));
@@ -556,6 +632,10 @@ fn progress_line(ui: &mut egui::Ui, now: Option<&NowPlaying>, p: &Palette) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 2.0), egui::Sense::hover());
     // Span the whole window width, past the header margins.
     let rect = egui::Rect::from_x_y_ranges(full.left() - 20.0..=full.right() + 20.0, rect.y_range());
+    paint_progress(ui, rect, now, p);
+}
+
+fn paint_progress(ui: &egui::Ui, rect: egui::Rect, now: Option<&NowPlaying>, p: &Palette) {
     let track = Color32::from_rgba_unmultiplied(p.ink.r(), p.ink.g(), p.ink.b(), 22);
     ui.painter().rect_filled(rect, 0, track);
     let frac = now.and_then(NowPlaying::progress).unwrap_or(0.0);
@@ -596,4 +676,18 @@ fn offset_key(n: &NowPlaying) -> String {
 fn fmt(d: Duration) -> String {
     let s = d.as_secs();
     format!("{}:{:02}", s / 60, s % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_needs_room() {
+        assert!(is_wide(DEFAULT_SIZE.into()));
+        assert!(!is_wide(Vec2::new(400.0, 520.0)));
+        assert!(is_wide(Vec2::new(1193.0, 702.0)));
+        assert!(!is_wide(Vec2::new(1193.0, 300.0)));
+        assert!(!is_wide(Vec2::new(600.0, 900.0)));
+    }
 }
