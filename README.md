@@ -163,7 +163,7 @@ Settings are stored in `%APPDATA%\lyrics\data\app.ron`. Delete this file to rese
 - Lyrics from [LRCLIB](https://lrclib.net), a free, community-run lyrics database. Missing or wrong lyrics can be fixed there.
 - Syllable timings from the free [Better Lyrics](https://better-lyrics.boidu.dev/) API, and more word timings from [Unison](https://unison.betterlyrics.org), its community lyrics database.
 - The karaoke look is inspired by [Aeri](https://github.com/grapedjuice/aeri) and Better Lyrics. The code here is its own.
-- Pronunciation uses [Lindera](https://github.com/lindera/lindera) with the IPADIC dictionary for Japanese, and [rust-pinyin](https://github.com/mozillazg/rust-pinyin) for Chinese.
+- Pronunciation uses [Lindera](https://github.com/lindera/lindera) with the IPADIC dictionary ([notice](assets/IPADIC-NOTICE.txt)) for Japanese, and [rust-pinyin](https://github.com/mozillazg/rust-pinyin) for Chinese.
 - Built with [egui / eframe](https://github.com/emilk/egui), [windows-rs](https://github.com/microsoft/windows-rs), [tray-icon](https://github.com/tauri-apps/tray-icon) and [global-hotkey](https://github.com/tauri-apps/global-hotkey).
 
 Lyrics shown by the app belong to their respective rights holders.
