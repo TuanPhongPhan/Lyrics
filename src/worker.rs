@@ -272,7 +272,7 @@ impl Sources {
         // Word-timed lyrics from Better Lyrics; line-timed ones are kept for later.
         let mut better = |title: &str, artist: &str, secs: f64| {
             let lines = self.better.find(title, artist, &np.album, secs)?.lines;
-            let found = (Lyrics::Synced(lines), Some(format!("Better Lyrics: {artist} — {title}")));
+            let found = (synced(lines), Some(format!("Better Lyrics: {artist} — {title}")));
             if has_words(&found.0) {
                 return Some(found);
             }
@@ -333,6 +333,12 @@ impl Sources {
     }
 }
 
+/// Timed lyrics, ready to show.
+fn synced(mut lines: Vec<Line>) -> Lyrics {
+    crate::roman::add(&mut lines);
+    Lyrics::Synced(lines)
+}
+
 fn has_words(lyrics: &Lyrics) -> bool {
     matches!(lyrics, Lyrics::Synced(lines) if lines.iter().any(|l| !l.words.is_empty()))
 }
@@ -352,7 +358,7 @@ pub fn from_record(r: Record) -> (Found, Song) {
 }
 
 fn from_unison(u: &unison::Found) -> Found {
-    (Lyrics::Synced(u.lines.clone()), Some(format!("Unison: {} — {}", u.artist, u.title)))
+    (synced(u.lines.clone()), Some(format!("Unison: {} — {}", u.artist, u.title)))
 }
 
 fn to_lyrics(r: Record) -> Lyrics {
@@ -363,14 +369,14 @@ fn to_lyrics(r: Record) -> Lyrics {
     if r.has_word_sync {
         if let Some(lines) = r.lyricsfile.as_deref().and_then(lrc::parse_lyricsfile) {
             if !lines.is_empty() {
-                return Lyrics::Synced(lines);
+                return synced(lines);
             }
         }
     }
-    if let Some(synced) = r.synced_lyrics.as_deref() {
-        let lines = lrc::parse(synced);
+    if let Some(text) = r.synced_lyrics.as_deref() {
+        let lines = lrc::parse(text);
         if !lines.is_empty() {
-            return Lyrics::Synced(lines);
+            return synced(lines);
         }
     }
     match r.plain_lyrics {

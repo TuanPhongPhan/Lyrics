@@ -5,10 +5,10 @@
 use crate::lrc::Word;
 use crate::theme::lerp_color;
 use eframe::egui::{
-    Color32, Galley, Painter, Pos2, Rangef, Rect, Shape, Vec2,
+    Color32, Galley, Painter, Pos2, Rangef, Shape, Vec2,
     epaint::{TextShape, Vertex},
     emath::GuiRounding as _,
-    pos2, vec2,
+    pos2,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -77,6 +77,11 @@ fn glow(start: Duration, end: Duration, pos: Duration) -> f32 {
     if pos < start { 0.0 } else { 1.0 - smooth(secs(end, pos) / GLOW_SECS) }
 }
 
+/// Size of a line that is this lit, compared to when it's sung.
+pub fn scale(lit: f32) -> f32 {
+    REST_SCALE + (1.0 - REST_SCALE) * smooth(lit)
+}
+
 /// How a line is drawn this frame.
 pub struct Look {
     pub size: f32,
@@ -113,7 +118,7 @@ pub fn paint(painter: &Painter, galley: &Arc<Galley>, words: &[Word], at: Pos2, 
     // Text is snapped to whole pixels; carry the rest in the letters, so motion is smooth.
     let snapped = at.round_to_pixels(painter.pixels_per_point());
     let shift = at - snapped;
-    let scale = REST_SCALE + (1.0 - REST_SCALE) * smooth(look.lit);
+    let scale = scale(look.lit);
     let middle = galley.size().y / 2.0;
     let letters = letters(galley, words, look);
     let mut letters = letters.iter();
@@ -207,11 +212,6 @@ fn letters(galley: &Galley, words: &[Word], look: &Look) -> Vec<Letter> {
         }
     }
     out
-}
-
-/// Where a line drawn at `at` can be hovered and clicked.
-pub fn bounds(galley: &Galley, at: Pos2) -> Rect {
-    Rect::from_min_size(at, vec2(galley.size().x.max(1.0), galley.size().y))
 }
 
 #[cfg(test)]

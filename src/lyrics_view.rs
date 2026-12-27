@@ -7,7 +7,7 @@ use crate::scroll::Scroller;
 use crate::theme::{self, Palette, lerp_color};
 use crate::worker::{Command, Lyrics};
 use eframe::egui::{
-    self, Color32, CursorIcon, FontId, Galley, Label, Margin, Painter, RichText, Sense, WidgetInfo, WidgetType,
+    self, Color32, CursorIcon, FontFamily, FontId, Galley, Label, Margin, Painter, RichText, Sense, WidgetInfo, WidgetType,
     scroll_area::ScrollBarVisibility,
     text::{LayoutJob, TextFormat},
 };
@@ -40,14 +40,21 @@ pub struct Setting {
     pub start_low: bool,
     /// Height over which lines fade out at the top and bottom.
     pub fade: f32,
+    /// Show how Chinese, Japanese and Korean lines are pronounced.
+    pub roman: bool,
 }
 
 impl Setting {
-    pub const NARROW: Self = Self { font_size: 22.0, start_low: false, fade: 36.0 };
+    pub const NARROW: Self = Self { font_size: 22.0, start_low: false, fade: 36.0, roman: true };
 
     /// Large lyrics beside a large cover, in a column this big.
     pub fn wide(column: egui::Vec2) -> Self {
-        Self { font_size: (column.x / 14.0).clamp(28.0, 46.0).round(), start_low: true, fade: column.y * 0.14 }
+        Self {
+            font_size: (column.x / 14.0).clamp(28.0, 46.0).round(),
+            start_low: true,
+            fade: column.y * 0.14,
+            roman: true,
+        }
     }
 }
 
@@ -171,20 +178,20 @@ impl LyricsView {
         let width = (area.width() - 2.0 * SIDE as f32).max(40.0);
 
         // Where each row goes, measured from the top of the list.
-        let galleys: Vec<Option<Arc<Galley>>> = rows
+        let texts: Vec<Option<LineText>> = rows
             .iter()
             .map(|(_, row)| match *row {
-                lrc::Row::Line(i) => Some(painter.layout_job(line_job(&lines[i], size, width))),
+                lrc::Row::Line(i) => Some(LineText::new(&painter, &lines[i], width, &setting)),
                 lrc::Row::Gap { .. } => None,
             })
             .collect();
         let rest_at = (area.height() * READING_AT).round();
         let mut y = if setting.start_low { rest_at } else { TOP_PAD };
-        let tops: Vec<f32> = galleys
+        let tops: Vec<f32> = texts
             .iter()
-            .map(|g| {
+            .map(|t| {
                 let top = y;
-                y += g.as_ref().map_or(size * LINE_HEIGHT, |g| g.size().y) + size * LINE_GAP;
+                y += t.as_ref().map_or(size * LINE_HEIGHT, LineText::height) + size * LINE_GAP;
                 top
             })
             .collect();
@@ -238,16 +245,16 @@ impl LyricsView {
             let lit =
                 ctx.animate_value_with_time(ui.id().with(("lit", r)), if is_current { 1.0 } else { 0.0 }, FADE);
             let at = egui::pos2(area.left() + SIDE as f32, area.top() + tops[r] - self.scroller.offset(r, time));
-            let height = galleys[r].as_ref().map_or(size * LINE_HEIGHT, |g| g.size().y);
+            let height = texts[r].as_ref().map_or(size * LINE_HEIGHT, LineText::height);
             if at.y > area.bottom() || at.y + height < area.top() {
                 continue;
             }
             let rest = if current.is_some_and(|c| r < c) { p.ink_sung } else { p.ink_next };
 
-            match (*row, &galleys[r]) {
-                (lrc::Row::Line(i), Some(galley)) => {
+            match (*row, &texts[r]) {
+                (lrc::Row::Line(i), Some(text)) => {
                     let line = &lines[i];
-                    let rect = karaoke::bounds(galley, at).intersect(area);
+                    let rect = text.bounds(at).intersect(area);
                     let sense = if can_seek { Sense::click() } else { Sense::hover() };
                     let resp = ui.interact(rect, ui.id().with(("line", r)), sense);
                     let kind = if can_seek { WidgetType::Button } else { WidgetType::Label };
@@ -270,7 +277,7 @@ impl LyricsView {
                         start: *start,
                         edges,
                     };
-                    karaoke::paint(&painter, galley, &line.words, at, &look);
+                    text.paint(&painter, line, at, &look, p);
                 }
                 (lrc::Row::Gap { start, end }, _) => {
                     let dots = Dots {
@@ -297,15 +304,74 @@ impl LyricsView {
     }
 }
 
-/// A lyric line in the list's font. Colours are added when it's painted.
-fn line_job(line: &lrc::Line, size: f32, width: f32) -> LayoutJob {
-    let text = if line.words.is_empty() {
-        line.text.clone()
-    } else {
-        line.words.iter().map(|w| w.text.as_str()).collect()
-    };
+/// A lyric line, laid out, with its pronunciation in a pill under it.
+struct LineText {
+    main: Arc<Galley>,
+    roman: Option<Pill>,
+}
+
+struct Pill {
+    text: Arc<Galley>,
+    font_size: f32,
+    /// Distance from the line's top.
+    top: f32,
+    /// Space around the text.
+    pad: egui::Vec2,
+}
+
+impl Pill {
+    fn size(&self) -> egui::Vec2 {
+        self.text.size() + 2.0 * self.pad
+    }
+}
+
+impl LineText {
+    fn new(painter: &Painter, line: &lrc::Line, width: f32, setting: &Setting) -> Self {
+        let size = setting.font_size;
+        let main = painter.layout_job(line_job(&line.text, &line.words, theme::bold_family(), size, width));
+        let roman = line.roman.as_ref().filter(|_| setting.roman).map(|r| {
+            let pad = egui::vec2(size * 0.28, size * 0.10).round();
+            let font_size = (size * 0.5).round().max(13.0);
+            let job = line_job(&r.text, &r.words, theme::strong_family(), font_size, width - 2.0 * pad.x);
+            Pill { text: painter.layout_job(job), font_size, top: main.size().y + (size * 0.14).round(), pad }
+        });
+        Self { main, roman }
+    }
+
+    fn height(&self) -> f32 {
+        self.roman.as_ref().map_or(self.main.size().y, |r| r.top + r.size().y)
+    }
+
+    /// Where the line can be hovered and clicked when it's drawn at `at`.
+    fn bounds(&self, at: egui::Pos2) -> egui::Rect {
+        let width = self.main.size().x.max(self.roman.as_ref().map_or(1.0, |r| r.size().x));
+        egui::Rect::from_min_size(at, egui::vec2(width, self.height()))
+    }
+
+    fn paint(&self, painter: &Painter, line: &lrc::Line, at: egui::Pos2, look: &Look, p: &Palette) {
+        karaoke::paint(painter, &self.main, &line.words, at, look);
+        let (Some(pill), Some(roman)) = (&self.roman, &line.roman) else { return };
+        let scale = karaoke::scale(look.lit);
+        let top_left = at + egui::vec2(0.0, pill.top);
+        // Shrinks to the left with its text.
+        let (size, middle) = (pill.size() * scale, top_left.y + pill.size().y / 2.0);
+        let rect = egui::Rect::from_min_size(egui::pos2(at.x, middle - size.y / 2.0), size);
+        let alpha = look.edges.alpha(middle);
+        let radius = (pill.font_size * 0.6).min(rect.height() / 2.0);
+        let outline = egui::Stroke::new(1.0, p.ink.gamma_multiply(0.10 * alpha));
+        painter.rect(rect, radius, p.ink.gamma_multiply(0.05 * alpha), outline, egui::StrokeKind::Inside);
+        // Small text needs more contrast than the large line above it.
+        let rest = if look.rest == p.ink_next { p.ink_soft } else { look.rest };
+        let look = Look { size: pill.font_size, rest, ..*look };
+        karaoke::paint(painter, &pill.text, &roman.words, top_left + egui::vec2(pill.pad.x * scale, pill.pad.y), &look);
+    }
+}
+
+/// Text in the list's style, from its words if it has any. Colours are added when it's painted.
+fn line_job(text: &str, words: &[lrc::Word], family: FontFamily, size: f32, width: f32) -> LayoutJob {
+    let text = if words.is_empty() { text.to_owned() } else { words.iter().map(|w| w.text.as_str()).collect() };
     let format = TextFormat {
-        font_id: FontId::new(size, theme::bold_family()),
+        font_id: FontId::new(size, family),
         line_height: Some(size * LINE_HEIGHT),
         color: Color32::WHITE,
         ..Default::default()

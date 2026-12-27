@@ -22,6 +22,7 @@ No account, API key or player plugin is needed.
 ### Lyrics
 - **Synced lyrics** that follow playback, with lines that ease into place.
 - **Karaoke highlighting** for songs whose lyrics include word timings: light sweeps through each word, and letters lift and glow as they're sung. Versions with word timings are preferred when they match the song's length.
+- **Pronunciation** in Latin letters under Chinese, Japanese and Korean lines, lit by the same sweep. It can be turned off in settings.
 - **Gap dots (• • •)** that fill up during intros and instrumental breaks.
 - **Click any line to jump** to that point in the song, if the player supports seeking.
 - **Per-song timing fix:** nudge lyrics earlier or later in 250 ms steps. The fix is remembered for that song only.
@@ -54,7 +55,8 @@ No account, API key or player plugin is needed.
 
 - Windows 10 or 11.
 - An internet connection, to fetch lyrics.
-- To build from source: [Rust](https://rustup.rs) 1.93 or newer with the MSVC toolchain. Edition 2024 is used.
+- About 65 MB of disk space, most of it for the built-in Japanese dictionary.
+- To build from source: [Rust](https://rustup.rs) 1.93 or newer with the MSVC toolchain. Edition 2024 is used. The first build downloads the Japanese dictionary.
 
 ## Getting started
 
@@ -81,7 +83,7 @@ For development, run `cargo run`. Debug builds keep a console window open for lo
    | 🔍 | Search LRCLIB by hand |
    | 📌 | Keep the window on top |
    | ↘ | Switch to mini mode |
-   | ⚙ | Settings: timing for this song, Keep on top, Start with Windows |
+   | ⚙ | Settings: timing for this song, Show pronunciation, Keep on top, Start with Windows |
 
 4. In mini mode, drag the strip anywhere. Double-click it, or use the expand button, to go back to the full window.
 
@@ -103,6 +105,7 @@ Open **Settings → Timing for this song**, then use **−** to show lyrics late
 - **Background thread:** a worker checks the media session every 500 ms and reacts at once to button presses. Between player updates it estimates the playback position from the last reported one.
 - **Lyrics lookup:** it asks Better Lyrics first. If that has no word timings for the song, it tries LRCLIB's exact `/api/get`, then falls back to a structured search, then the "Artist - Song" split, and finally a free-text search. Results whose length matches the track are preferred.
 - **Word timings:** these come from Better Lyrics (TTML, timed by syllable), else LRCLIB's `lyricsfile` (YAML), else Unison (TTML), and only from a version within 3 seconds of the song's length. Otherwise standard LRC is used, including `[offset:]` tags, `<mm:ss.xx>` word stamps and lines with several timestamps.
+- **Pronunciation:** some lyrics from Better Lyrics bring their own. Otherwise it's worked out on your computer: pinyin without tones for Chinese, Hepburn for Japanese and Revised Romanization for Korean. Characters with several readings are sometimes given the wrong one.
 - **What is sent:** Better Lyrics, LRCLIB and Unison receive the song's title, artist, album and length.
 - **Karaoke drawing:** egui lays text out as one quad per letter. The app moves and recolours those quads each frame, so no shaders are needed.
 - **Cover colours:** the palette comes from grouping the cover's colours by hue, with contrast ratios enforced and covered by tests.
@@ -115,6 +118,8 @@ Open **Settings → Timing for this song**, then use **−** to show lyrics late
 | `src/app.rs` | Main window, header, controls, settings |
 | `src/lyrics_view.rs` | Synced lyrics list, gap dots, empty states |
 | `src/karaoke.rs` | Word sweep, letter lift and glow, smooth playback clock |
+| `src/roman.rs` | Pronunciation of Chinese, Japanese and Korean lines |
+| `src/kana.rs` | Japanese kana in Latin letters |
 | `src/scroll.rs` | Easing lines to their new place |
 | `src/backdrop.rs` | Moving background made from the cover |
 | `src/mini.rs` | Mini strip |
@@ -158,6 +163,7 @@ Settings are stored in `%APPDATA%\lyrics\data\app.ron`. Delete this file to rese
 - Lyrics from [LRCLIB](https://lrclib.net), a free, community-run lyrics database. Missing or wrong lyrics can be fixed there.
 - Syllable timings from the free [Better Lyrics](https://better-lyrics.boidu.dev/) API, and more word timings from [Unison](https://unison.betterlyrics.org), its community lyrics database.
 - The karaoke look is inspired by [Aeri](https://github.com/grapedjuice/aeri) and Better Lyrics. The code here is its own.
+- Pronunciation uses [Lindera](https://github.com/lindera/lindera) with the IPADIC dictionary for Japanese, and [rust-pinyin](https://github.com/mozillazg/rust-pinyin) for Chinese.
 - Built with [egui / eframe](https://github.com/emilk/egui), [windows-rs](https://github.com/microsoft/windows-rs), [tray-icon](https://github.com/tauri-apps/tray-icon) and [global-hotkey](https://github.com/tauri-apps/global-hotkey).
 
 Lyrics shown by the app belong to their respective rights holders.

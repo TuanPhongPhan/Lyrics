@@ -1,6 +1,7 @@
 //! Synced lyrics: a minimal LRC parser and LRCLIB's word-timed Lyricsfile.
 
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -10,6 +11,16 @@ pub struct Line {
     /// When the line ends, if known.
     pub end: Option<Duration>,
     /// Word (or syllable) timings, if known. Word texts include their trailing space.
+    pub words: Vec<Word>,
+    /// How it's pronounced, for Chinese, Japanese and Korean.
+    pub roman: Option<Roman>,
+}
+
+/// A line's pronunciation in Latin letters.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Roman {
+    pub text: String,
+    /// Timed like the line's words; empty if it has none.
     pub words: Vec<Word>,
 }
 
@@ -23,6 +34,9 @@ pub struct Word {
 
 /// Longest guessed word: a pause after a word isn't part of it.
 const WORD_GUESS_MAX: Duration = Duration::from_millis(1500);
+/// The same for each character of Chinese, Japanese and Korean, where a "word" can be
+/// a whole phrase, as it has no spaces.
+const CHAR_GUESS_MAX: Duration = Duration::from_millis(600);
 
 /// A word before missing ends are filled in: start, end if known, text.
 type RawWord = (Duration, Option<Duration>, String);
@@ -34,7 +48,8 @@ fn with_ends(raw: Vec<RawWord>, line_end: Option<Duration>) -> Vec<Word> {
         .enumerate()
         .map(|(i, (start, end, text))| {
             let end = end.unwrap_or_else(|| {
-                let limit = start + WORD_GUESS_MAX;
+                let chars = text.chars().filter(|c| crate::roman::is_foreign(*c)).count() as u32;
+                let limit = start + WORD_GUESS_MAX.max(CHAR_GUESS_MAX * chars);
                 starts.get(i + 1).copied().or(line_end).unwrap_or(limit).min(limit)
             });
             Word { start, end: end.max(start), text }
@@ -83,7 +98,7 @@ pub fn parse(src: &str) -> Vec<Line> {
         .map(|(i, (ms, text, stamped))| {
             let next = starts.get(i + 1).map(|n| at(*n));
             let raw = stamped.into_iter().map(|(start, end, t)| (at(start), end.map(at), t)).collect();
-            Line { time: at(ms), text, end: None, words: with_ends(raw, next) }
+            Line { time: at(ms), text, words: with_ends(raw, next), ..Default::default() }
         })
         .collect()
 }
@@ -211,6 +226,7 @@ pub fn parse_lyricsfile(yaml: &str) -> Option<Vec<Line>> {
                 text,
                 end: l.end_ms.map(Duration::from_millis),
                 words,
+                roman: None,
             })
         })
         .collect();
@@ -231,13 +247,15 @@ pub struct Ttml {
 enum Role {
     Main,
     Backing,
-    /// Translations and romanizations.
+    /// Translations.
     Skip,
 }
 
 /// A TTML line being read.
 #[derive(Default)]
 struct TtmlLine {
+    /// Its id, which ties a pronunciation to its line.
+    key: Option<String>,
     time: Option<Duration>,
     end: Option<Duration>,
     main: Vec<RawWord>,
@@ -263,7 +281,7 @@ impl TtmlLine {
         let time = self.time.or_else(|| raw.first().map(|w| w.0))?;
         let text = if raw.is_empty() { self.loose } else { raw.iter().map(|w| w.2.as_str()).collect() };
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        (!text.is_empty()).then(|| Line { time, text, end: self.end, words: with_ends(raw, self.end) })
+        (!text.is_empty()).then(|| Line { time, text, end: self.end, words: with_ends(raw, self.end), roman: None })
     }
 }
 
@@ -282,8 +300,11 @@ pub fn parse_ttml(xml: &str) -> Option<Ttml> {
     let mut duration = None;
     let mut lines = Vec::new();
     let mut line: Option<TtmlLine> = None;
-    // One entry per open <span>: its role, and whether it is a timed word.
-    let mut spans: Vec<(Role, bool)> = Vec::new();
+    // The role of each open <span>.
+    let mut spans: Vec<Role> = Vec::new();
+    // Pronunciations come first, in the head, by the key of their line.
+    let mut romans: HashMap<String, Roman> = HashMap::new();
+    let mut in_roman = false;
 
     loop {
         let mut text: Option<String> = None;
@@ -293,10 +314,21 @@ pub fn parse_ttml(xml: &str) -> Option<Ttml> {
                 b"body" => duration = time(&e, "dur"),
                 b"p" => {
                     spans.clear();
-                    line = Some(TtmlLine { time: time(&e, "begin"), end: time(&e, "end"), ..Default::default() });
+                    line = Some(TtmlLine {
+                        key: attr(&e, "itunes:key"),
+                        time: time(&e, "begin"),
+                        end: time(&e, "end"),
+                        ..Default::default()
+                    });
+                }
+                b"transliteration" => in_roman = attr(&e, "xml:lang").is_some_and(|l| l.ends_with("-Latn")),
+                b"text" if in_roman => {
+                    spans.clear();
+                    // It has no time of its own; the line's is used.
+                    line = Some(TtmlLine { key: attr(&e, "for"), time: Some(Duration::ZERO), ..Default::default() });
                 }
                 b"span" => {
-                    let outer = spans.last().map_or(Role::Main, |s| s.0);
+                    let outer = spans.last().copied().unwrap_or(Role::Main);
                     let named = attr(&e, "ttm:role");
                     let role = match named.as_deref() {
                         _ if outer == Role::Skip => Role::Skip,
@@ -309,7 +341,7 @@ pub fn parse_ttml(xml: &str) -> Option<Ttml> {
                     if let (Some(line), Some(start)) = (line.as_mut(), start) {
                         line.words(role).push((start, time(&e, "end"), String::new()));
                     }
-                    spans.push((role, start.is_some()));
+                    spans.push(role);
                 }
                 _ => {}
             },
@@ -318,7 +350,18 @@ pub fn parse_ttml(xml: &str) -> Option<Ttml> {
                 b"span" => {
                     spans.pop();
                 }
-                b"p" => lines.extend(line.take().and_then(TtmlLine::finish)),
+                b"transliteration" => in_roman = false,
+                b"text" if in_roman => {
+                    let Some(mut done) = line.take() else { continue };
+                    if let (Some(key), Some(l)) = (done.key.take(), done.finish()) {
+                        romans.insert(key, Roman { text: l.text, words: l.words });
+                    }
+                }
+                b"p" => {
+                    let Some(done) = line.take() else { continue };
+                    let roman = done.key.as_ref().and_then(|k| romans.remove(k));
+                    lines.extend(done.finish().map(|l| Line { roman, ..l }));
+                }
                 _ => {}
             },
             Event::Text(t) => text = Some(t.decode().ok()?.into_owned()),
@@ -332,7 +375,7 @@ pub fn parse_ttml(xml: &str) -> Option<Ttml> {
         }
 
         let (Some(text), Some(line)) = (text, line.as_mut()) else { continue };
-        let (role, in_word) = spans.last().copied().unwrap_or((Role::Main, false));
+        let role = spans.last().copied().unwrap_or(Role::Main);
         if role == Role::Skip {
             continue;
         }
@@ -344,8 +387,9 @@ pub fn parse_ttml(xml: &str) -> Option<Ttml> {
                     word.2.push(' ');
                 }
             }
-            Some(word) if in_word => word.2.push_str(&text),
-            _ => line.loose.push_str(&text),
+            // Punctuation can come after the timed word it belongs to.
+            Some(word) => word.2.push_str(&text),
+            None => line.loose.push_str(&text),
         }
     }
 
@@ -536,6 +580,7 @@ lines:
             text: "w".into(),
             end: Some(ms(end)),
             words: vec![Word { start: ms(t), end: ms(end), text: "w".into() }],
+            roman: None,
         };
         // 1 s pause: no gap. 10 s pause: gap from the line's end.
         let r = rows(&[line(1000, 2000), line(3000, 5000), line(15_000, 16_000)]);
@@ -588,6 +633,26 @@ lines:
         assert_eq!(t.lines[0].text, "Go (oh no)");
         assert_eq!(t.lines[0].words.len(), 3);
         assert_eq!(t.lines[0].words[1].start, ms(1500));
+    }
+
+    #[test]
+    fn ttml_brings_its_pronunciation() {
+        let xml = r#"<tt><head><metadata><iTunesMetadata><translations><translation xml:lang="en-US"><text for="L1">Not this</text></translation></translations><transliterations><transliteration xml:lang="ko-Latn"><text for="L2"><span begin="3.0" end="3.5">sa</span><span begin="3.5" end="4.0">rang</span>)</text><text for="L3">jo a</text></transliteration></transliterations></iTunesMetadata></metadata></head><body dur="9.0"><div><p begin="1.0" end="2.0" itunes:key="L1">Hi</p><p begin="3.0" end="4.0" itunes:key="L2"><span begin="3.0" end="4.0">사랑</span></p><p begin="5.0" end="6.0" itunes:key="L3">좋아</p></div></body></tt>"#;
+        let t = parse_ttml(xml).unwrap();
+        assert_eq!(t.lines.len(), 3);
+        assert_eq!(t.lines[0].roman, None);
+        let roman = t.lines[1].roman.as_ref().unwrap();
+        assert_eq!((roman.text.as_str(), roman.words.len(), roman.words[1].start), ("sarang)", 2, ms(3500)));
+        assert_eq!(t.lines[2].roman, Some(Roman { text: "jo a".into(), words: Vec::new() }));
+    }
+
+    #[test]
+    fn phrases_without_spaces_get_time_for_each_character() {
+        let end = |text: &str, line_end| with_ends(vec![(ms(0), None, text.into())], Some(ms(line_end)))[0].end;
+        assert_eq!(end("故事的小黃花從出生那年就飄著", 6400), ms(6400));
+        assert_eq!(end("故事的", 6400), ms(1800));
+        assert_eq!(end("我", 6400), ms(1500));
+        assert_eq!(end("extraordinarily", 6400), ms(1500));
     }
 
     #[test]

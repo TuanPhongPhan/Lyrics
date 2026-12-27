@@ -34,6 +34,8 @@ fn is_wide(window: Vec2) -> bool {
 #[serde(default)]
 pub struct Settings {
     pub always_on_top: bool,
+    /// Show how Chinese, Japanese and Korean lyrics are pronounced.
+    pub pronunciation: bool,
     /// Timing fix per song ("artist\u{1f}title" → ms); positive shows lyrics earlier.
     pub offsets: HashMap<String, i64>,
     pub mini: bool,
@@ -47,6 +49,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             always_on_top: false,
+            pronunciation: true,
             offsets: HashMap::new(),
             mini: false,
             full_size: DEFAULT_SIZE,
@@ -410,6 +413,7 @@ impl LyricsApp {
                         ui.colored_label(Color32::from_rgb(0xff, 0x9e, 0x9e), e);
                     });
                 }
+                let setting = Setting { roman: self.settings.pronunciation, ..setting };
                 let action = self.view.show(
                     ui,
                     &snap.lyrics,
@@ -524,6 +528,8 @@ impl LyricsApp {
             }
         });
         ui.separator();
+        ui.checkbox(&mut self.settings.pronunciation, "Show pronunciation")
+            .on_hover_text("For Chinese, Japanese and Korean lyrics");
         if ui.checkbox(&mut self.settings.always_on_top, "Keep on top").changed() {
             self.apply_level(ui.ctx());
         }
