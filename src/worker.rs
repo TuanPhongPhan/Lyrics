@@ -1,5 +1,6 @@
 //! Background thread: polls the media session and fetches lyrics on track change.
 
+use crate::better_lyrics;
 use crate::lrc::{self, Line};
 use crate::lrclib::{self, Client, Record};
 use crate::media::{Media, NowPlaying};
@@ -97,8 +98,7 @@ fn run(state: State, ctx: eframe::egui::Context, commands: Receiver<Command>) {
     };
     state.lock().unwrap().media_error = None;
 
-    let client = Client::new();
-    let unison = unison::Client::new();
+    let sources = Sources::new();
     let mut current_key: Option<(String, String)> = None;
     let mut last_error: Option<Instant> = None;
     let mut cover_tries: u8 = 0;
@@ -180,7 +180,7 @@ fn run(state: State, ctx: eframe::egui::Context, commands: Receiver<Command>) {
                 let (lyrics, matched) = match cached {
                     Some(hit) => hit,
                     None => {
-                        let result = fetch(&client, &unison, &np);
+                        let result = sources.fetch(&np);
                         let mut s = state.lock().unwrap();
                         if let Some(picked) = s.cache.get(&key) {
                             // The user picked a search result while we were fetching: keep it.
@@ -252,49 +252,84 @@ fn decode_cover(bytes: &[u8]) -> Option<Cover> {
     Some(Cover { small, large, backdrop, palette })
 }
 
-/// Best lyrics for the track: word-timed ones from LRCLIB, then Unison, then line-timed,
-/// then plain.
-fn fetch(client: &Client, unison: &unison::Client, np: &NowPlaying) -> Found {
-    let secs = np.duration.map(|d| d.as_secs_f64());
-    let found = client.find(&np.title, &np.artist, &np.album, secs).map(|r| r.map(from_record));
-    let matched = match found {
-        Ok(Some((found, _))) if matches!(found.0, Lyrics::Instrumental) || has_words(&found.0) => return found,
-        other => other,
-    };
+/// Everywhere lyrics come from.
+struct Sources {
+    better: better_lyrics::Client,
+    lrclib: Client,
+    unison: unison::Client,
+}
 
-    // Look for word timings under the matched song's own name: a video's title and length
-    // can be quite different from the song's.
-    let (title, artist, secs) = match &matched {
-        Ok(Some((_, song))) => {
-            let near = secs.filter(|s| (s - song.secs).abs() <= 10.0);
-            (song.title.clone(), song.artist.clone(), near.or(Some(song.secs)))
+impl Sources {
+    fn new() -> Self {
+        Self { better: better_lyrics::Client::new(), lrclib: Client::new(), unison: unison::Client::new() }
+    }
+
+    /// Best lyrics for the track: word-timed ones from Better Lyrics (the most precise),
+    /// LRCLIB, then Unison; then line-timed, then plain.
+    fn fetch(&self, np: &NowPlaying) -> Found {
+        let secs = np.duration.map(|d| d.as_secs_f64()).filter(|s| *s > 1.0);
+        let mut last_resort: Option<Found> = None;
+        // Word-timed lyrics from Better Lyrics; line-timed ones are kept for later.
+        let mut better = |title: &str, artist: &str, secs: f64| {
+            let lines = self.better.find(title, artist, &np.album, secs)?.lines;
+            let found = (Lyrics::Synced(lines), Some(format!("Better Lyrics: {artist} — {title}")));
+            if has_words(&found.0) {
+                return Some(found);
+            }
+            last_resort.get_or_insert(found);
+            None
+        };
+        if let Some(found) = secs.and_then(|secs| better(&np.title, &np.artist, secs)) {
+            return found;
         }
-        _ => match lrclib::split_artist_title(&np.title) {
-            Some((artist, title)) => (title, artist, secs),
-            None => (lrclib::clean_title(&np.title), np.artist.clone(), secs),
-        },
-    };
-    let secs = secs.filter(|s| *s > 1.0);
-    if let (Ok(Some(_)), Some(secs)) = (&matched, secs) {
-        // A failure here only costs the word timings.
-        if let Ok(Some(r)) = client.find_word_timed(&title, &artist, secs) {
-            let (better, _) = from_record(r);
-            if has_words(&better.0) {
-                return better;
+
+        let found = self.lrclib.find(&np.title, &np.artist, &np.album, secs).map(|r| r.map(from_record));
+        let matched = match found {
+            Ok(Some((found, _))) if matches!(found.0, Lyrics::Instrumental) || has_words(&found.0) => return found,
+            other => other,
+        };
+
+        // Look for word timings under the matched song's own name: a video's title and length
+        // can be quite different from the song's.
+        let (title, artist, secs) = match &matched {
+            Ok(Some((_, song))) => {
+                let near = secs.filter(|s| (s - song.secs).abs() <= 10.0);
+                (song.title.clone(), song.artist.clone(), near.or(Some(song.secs)).filter(|s| *s > 1.0))
+            }
+            _ => match lrclib::split_artist_title(&np.title) {
+                Some((artist, title)) => (title, artist, secs),
+                None => (lrclib::clean_title(&np.title), np.artist.clone(), secs),
+            },
+        };
+        if let Some(secs) = secs {
+            let same = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
+            if !(same(&title, &np.title) && same(&artist, &np.artist)) {
+                if let Some(found) = better(&title, &artist, secs) {
+                    return found;
+                }
+            }
+            if matches!(matched, Ok(Some(_))) {
+                // A failure here only costs the word timings.
+                if let Ok(Some(r)) = self.lrclib.find_word_timed(&title, &artist, secs) {
+                    let (found, _) = from_record(r);
+                    if has_words(&found.0) {
+                        return found;
+                    }
+                }
             }
         }
-    }
-    let other = unison.find(&title, &artist, &np.album, secs);
-    if let Some(u) = other.as_ref().filter(|u| u.word_timed()) {
-        return from_unison(u);
-    }
+        let other = self.unison.find(&title, &artist, &np.album, secs);
+        if let Some(u) = other.as_ref().filter(|u| u.word_timed()) {
+            return from_unison(u);
+        }
 
-    match (matched, other) {
-        (Ok(Some((found, _))), _) if matches!(found.0, Lyrics::Synced(_)) => found,
-        (_, Some(u)) => from_unison(&u),
-        (Ok(Some((found, _))), None) => found,
-        (Ok(None), None) => (Lyrics::NotFound, None),
-        (Err(e), None) => (Lyrics::Error(e), None),
+        match (matched, last_resort.or(other.as_ref().map(from_unison))) {
+            (Ok(Some((found, _))), _) if matches!(found.0, Lyrics::Synced(_)) => found,
+            (_, Some(found)) => found,
+            (Ok(Some((found, _))), None) => found,
+            (Ok(None), None) => (Lyrics::NotFound, None),
+            (Err(e), None) => (Lyrics::Error(e), None),
+        }
     }
 }
 
@@ -407,7 +442,7 @@ mod tests {
     #[test]
     #[ignore = "needs the internet"]
     fn live_lookup_finds_word_timings() {
-        let (client, unison) = (Client::new(), unison::Client::new());
+        let sources = Sources::new();
         let find = |title: &str, artist: &str, secs: u64| {
             let np = NowPlaying {
                 title: title.into(),
@@ -420,16 +455,19 @@ mod tests {
                 can_seek: false,
             };
             let began = Instant::now();
-            let found = fetch(&client, &unison, &np);
+            let found = sources.fetch(&np);
             println!("{title}: {:?}, words: {}, {:?}", found.1, has_words(&found.0), began.elapsed());
             found
         };
         assert!(has_words(&find("the cure", "Olivia Rodrigo", 297).0));
         assert!(has_words(&find("Blinding Lights", "The Weeknd", 200).0));
+        assert!(has_words(&find("Supernova", "aespa", 178).0));
+        assert!(has_words(&find("Bohemian Rhapsody", "Queen", 354).0));
+        find("99 Luftballons", "Nena", 233);
         find("Olivia Rodrigo - the cure (Official Video)", "OliviaRodrigoVEVO", 310);
         assert!(has_words(&find("APT.", "ROSÉ & Bruno Mars", 170).0));
         assert!(matches!(find("zzqqxx nothing", "nobody at all zz", 200).0, Lyrics::NotFound));
-        let u = unison.find("the cure", "Olivia Rodrigo", "", Some(297.0)).expect("on Unison");
+        let u = sources.unison.find("the cure", "Olivia Rodrigo", "", Some(297.0)).expect("on Unison");
         assert!(u.word_timed());
     }
 }

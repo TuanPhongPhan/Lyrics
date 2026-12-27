@@ -4,6 +4,7 @@
 mod app;
 mod autostart;
 mod backdrop;
+mod better_lyrics;
 mod corner;
 mod karaoke;
 mod lrc;
