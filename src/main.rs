@@ -42,6 +42,8 @@ fn main() -> eframe::Result {
             .with_min_inner_size([280.0, 80.0])
             // Needed for mini mode's rounded corners; can't be switched on later.
             .with_transparent(true),
+        // The app places its window itself, and always opens it at the same size.
+        persist_window: false,
         ..Default::default()
     };
 

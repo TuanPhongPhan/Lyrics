@@ -294,8 +294,10 @@ pub mod icon {
     pub const PIN: &str = "\u{E718}";
     pub const PINNED: &str = "\u{E840}";
     pub const SETTINGS: &str = "\u{E713}";
-    pub const MINI: &str = "\u{E73F}";
-    pub const EXPAND: &str = "\u{E740}";
+    pub const MINI: &str = "\u{EE49}";
+    pub const EXPAND: &str = "\u{EE47}";
+    pub const FULLSCREEN: &str = "\u{E740}";
+    pub const LEAVE_FULLSCREEN: &str = "\u{E73F}";
 }
 
 fn read_font(file: &str) -> Option<Vec<u8>> {

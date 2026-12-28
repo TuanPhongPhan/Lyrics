@@ -33,10 +33,11 @@ No account, API key or player plugin is needed.
 ### Look and feel
 - Colours taken from the album cover, with contrast checked against WCAG.
 - **Moving background:** the blurred cover drifts slowly behind the lyrics while music plays.
-- **Wide layout:** a large cover beside large lyrics. The window opens this way; make it smaller than 760 × 400 for the compact layout.
+- **Wide layout:** a large cover beside large lyrics. The window opens this way, at 1200 × 780; make it smaller than 760 × 400 for the compact layout.
+- **Fullscreen:** press `F11` or `F`. The cover and lyrics grow with the screen, and the mouse pointer hides when you're not using it. `Esc` takes you back.
 - **Mini mode:** a compact strip with the cover, the current line with the same word sweep, the next line and a progress line. It moves to the bottom-right corner, and returns to its previous size and position when you expand it.
 - Playback controls (previous, play/pause, next) appear when you hover over the window.
-- Window size, position, mode and settings are remembered between launches.
+- Window position, mode and settings are remembered between launches.
 
 ### Desktop integration
 - **Tray icon:** left-click to show or hide the window. Right-click for a menu: Show/Hide lyrics, Mini mode, Keep on top and Quit. The tooltip shows the current song.
@@ -82,6 +83,7 @@ For development, run `cargo run`. Debug builds keep a console window open for lo
    | ⏮ ⏯ ⏭ | Previous, play/pause and next in your player |
    | 🔍 | Search LRCLIB by hand |
    | 📌 | Keep the window on top |
+   | ⤢ | Fullscreen, or back to the window |
    | ↘ | Switch to mini mode |
    | ⚙ | Settings: timing for this song, Show pronunciation, Keep on top, Start with Windows |
 
@@ -133,7 +135,7 @@ Open **Settings → Timing for this song**, then use **−** to show lyrics late
 | `src/search.rs` | Manual search panel |
 | `src/tray.rs` | Tray icon and global shortcuts |
 | `src/autostart.rs` | Start with Windows (registry Run key) |
-| `src/corner.rs` | Places mini mode in the screen corner |
+| `src/corner.rs` | Places the window and mini mode on the screen |
 | `assets/` | App icon (`icon.png`, `icon.ico`) and Windows resource script |
 | `examples/make_icon.rs` | Draws the app icon again: `cargo run --example make_icon` |
 

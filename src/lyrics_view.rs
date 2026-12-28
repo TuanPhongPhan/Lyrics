@@ -42,18 +42,21 @@ pub struct Setting {
     pub fade: f32,
     /// Show how Chinese, Japanese and Korean lines are pronounced.
     pub roman: bool,
+    /// How much larger than usual everything is, for fullscreen.
+    pub scale: f32,
 }
 
 impl Setting {
-    pub const NARROW: Self = Self { font_size: 22.0, start_low: false, fade: 36.0, roman: true };
+    pub const NARROW: Self = Self { font_size: 22.0, start_low: false, fade: 36.0, roman: true, scale: 1.0 };
 
     /// Large lyrics beside a large cover, in a column this big.
-    pub fn wide(column: egui::Vec2) -> Self {
+    pub fn wide(column: egui::Vec2, scale: f32) -> Self {
         Self {
-            font_size: (column.x / 14.0).clamp(28.0, 46.0).round(),
+            font_size: (column.x / 14.0).clamp(28.0, 46.0 * scale).round(),
             start_low: true,
             fade: column.y * 0.14,
             roman: true,
+            scale,
         }
     }
 }
@@ -96,30 +99,32 @@ impl LyricsView {
         commands: &Sender<Command>,
     ) -> ViewAction {
         let mut action = ViewAction::None;
+        let scale = setting.scale;
         match lyrics {
             Lyrics::Idle => message(
                 ui,
                 p,
+                scale,
                 "Play something",
                 "Lyrics show up here for whatever's playing in Spotify, your browser or any media app.",
             ),
             Lyrics::Loading => {
                 let title = now.map(|n| n.title.as_str()).unwrap_or("this song");
-                message(ui, p, &format!("Finding lyrics for {title}…"), "");
+                message(ui, p, scale, &format!("Finding lyrics for {title}…"), "");
             }
-            Lyrics::Instrumental => message(ui, p, "No words in this one.", "Enjoy the music."),
+            Lyrics::Instrumental => message(ui, p, scale, "No words in this one.", "Enjoy the music."),
             Lyrics::NotFound => {
-                message(ui, p, "No lyrics found for this song.", "Search LRCLIB by hand to pick the right match.");
+                message(ui, p, scale, "No lyrics found for this song.", "Search LRCLIB by hand to pick the right match.");
                 padded(ui, |ui| {
-                    if ui.button(RichText::new("Search by hand").size(15.0)).clicked() {
+                    if ui.button(RichText::new("Search by hand").size(15.0 * scale)).clicked() {
                         action = ViewAction::OpenSearch;
                     }
                 });
             }
             Lyrics::Error(e) => {
-                message(ui, p, "Can't reach LRCLIB.", "Trying again in 15 seconds.");
+                message(ui, p, scale, "Can't reach LRCLIB.", "Trying again in 15 seconds.");
                 padded(ui, |ui| {
-                    ui.label(RichText::new(e).size(12.0).color(p.ink_sung));
+                    ui.label(RichText::new(e).size(12.0 * scale).color(p.ink_sung));
                 });
             }
             Lyrics::Plain(text) => {
@@ -131,11 +136,12 @@ impl LyricsView {
                             ui.add_space(14.0);
                             ui.label(
                                 RichText::new("These lyrics aren't timed, so they won't scroll along.")
-                                    .size(13.0)
+                                    .size(13.0 * scale)
                                     .color(p.ink_sung),
                             );
                             ui.add_space(10.0);
-                            ui.add(Label::new(RichText::new(text).size(17.0).line_height(Some(17.0 * 1.45)).color(p.ink)).wrap());
+                            let size = 17.0 * scale;
+                            ui.add(Label::new(RichText::new(text).size(size).line_height(Some(size * 1.45)).color(p.ink)).wrap());
                             ui.add_space(40.0);
                         });
                     });
@@ -416,20 +422,20 @@ fn padded<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
 }
 
 /// Heading plus one line of help, placed a third of the way down.
-fn message(ui: &mut egui::Ui, p: &Palette, heading: &str, body: &str) {
+fn message(ui: &mut egui::Ui, p: &Palette, scale: f32, heading: &str, body: &str) {
     ui.add_space((ui.available_height() * 0.3).max(16.0));
     padded(ui, |ui| {
-        ui.set_max_width(380.0);
+        ui.set_max_width(380.0 * scale);
         ui.add(
-            Label::new(RichText::new(heading).font(FontId::new(22.0, theme::bold_family())).color(p.ink))
+            Label::new(RichText::new(heading).font(FontId::new(22.0 * scale, theme::bold_family())).color(p.ink))
                 .wrap()
                 .selectable(false),
         );
         if !body.is_empty() {
-            ui.add_space(6.0);
-            ui.add(Label::new(RichText::new(body).size(15.0).color(p.ink_soft)).wrap().selectable(false));
+            ui.add_space(6.0 * scale);
+            ui.add(Label::new(RichText::new(body).size(15.0 * scale).color(p.ink_soft)).wrap().selectable(false));
         }
-        ui.add_space(14.0);
+        ui.add_space(14.0 * scale);
     });
 }
 
