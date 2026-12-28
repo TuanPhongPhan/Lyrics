@@ -101,11 +101,7 @@ fn run(state: State, ctx: eframe::egui::Context, commands: Receiver<Command>) {
     let sources = Sources::new();
     let mut current_key: Option<(String, String)> = None;
     let mut last_error: Option<Instant> = None;
-    let mut cover_tries: u8 = 0;
-    let mut cover_check: u32 = 0;
-    // Hash of the thumbnail currently shown, and of the previous song's.
-    let mut cover_hash: Option<u64> = None;
-    let mut stale_hash: Option<u64> = None;
+    let mut covers = CoverWatch::default();
     let mut seek_hold: Option<(Duration, Instant)> = None;
 
     loop {
@@ -135,41 +131,31 @@ fn run(state: State, ctx: eframe::egui::Context, commands: Receiver<Command>) {
                 s.matched = None;
             }
             if key != current_key {
-                s.cover = None;
-                s.cover_large = None;
-                s.backdrop = None;
-                s.palette = Palette::dusk();
-                s.cover_version += 1;
-                cover_tries = if now.is_some() { COVER_TRIES } else { 0 };
-                stale_hash = cover_hash.take().or(stale_hash);
+                if !covers.song_changed(now.as_ref()) {
+                    s.cover = None;
+                    s.cover_large = None;
+                    s.backdrop = None;
+                    s.palette = Palette::dusk();
+                    s.cover_version += 1;
+                }
                 seek_hold = None;
             }
         }
         ctx.request_repaint();
 
         // Cover first: it's local and quick, so colours change before lyrics arrive.
-        cover_check = cover_check.wrapping_add(1);
-        let check = cover_tries > 0 || (now.is_some() && cover_check % COVER_RECHECK == 0);
-        if check {
-            let last_try = cover_tries == 1;
-            cover_tries = cover_tries.saturating_sub(1);
-            if let Some(bytes) = media.thumbnail() {
-                let hash = hash_bytes(&bytes);
-                // While retries remain, the previous song's picture is most likely stale.
-                let stale = if cover_tries > 0 || last_try { stale_hash } else { None };
-                if cover_action(hash, cover_hash, stale, last_try) == CoverAction::Apply {
-                    if let Some(cover) = decode_cover(&bytes) {
-                        cover_hash = Some(hash);
-                        let mut s = state.lock().unwrap();
-                        s.cover = Some(Arc::new(cover.small));
-                        s.cover_large = Some(Arc::new(cover.large));
-                        s.backdrop = Some(Arc::new(cover.backdrop));
-                        s.palette = cover.palette;
-                        s.cover_version += 1;
-                        drop(s);
-                        ctx.request_repaint();
-                    }
-                }
+        if covers.due() && let Some(bytes) = media.thumbnail() {
+            let hash = hash_bytes(&bytes);
+            if covers.wants(hash) && let Some(cover) = decode_cover(&bytes) {
+                covers.shown = Some(hash);
+                let mut s = state.lock().unwrap();
+                s.cover = Some(Arc::new(cover.small));
+                s.cover_large = Some(Arc::new(cover.large));
+                s.backdrop = Some(Arc::new(cover.backdrop));
+                s.palette = cover.palette;
+                s.cover_version += 1;
+                drop(s);
+                ctx.request_repaint();
             }
         }
 
@@ -385,21 +371,68 @@ fn to_lyrics(r: Record) -> Lyrics {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum CoverAction {
-    Skip,
-    Apply,
+#[derive(Clone)]
+struct CoverSong {
+    key: TrackKey,
+    album: String,
 }
 
-/// Decide what to do with a thumbnail read from the player.
-/// `shown` is the cover on screen; `stale` the previous song's cover (only
-/// passed while we're still waiting for this song's); on the `last_try`
-/// a stale-looking cover is accepted, since songs from one album share it.
-fn cover_action(read: u64, shown: Option<u64>, stale: Option<u64>, last_try: bool) -> CoverAction {
-    if shown == Some(read) || (stale == Some(read) && !last_try) {
-        CoverAction::Skip
-    } else {
-        CoverAction::Apply
+impl CoverSong {
+    /// Whether they have the same cover: songs on one album do.
+    fn same_cover(&self, other: &Self) -> bool {
+        self.key == other.key || (!self.album.is_empty() && self.album == other.album)
+    }
+}
+
+/// Works out which of the pictures the player hands out belong to the current song.
+/// Pictures are told apart by their hash.
+#[derive(Default)]
+struct CoverWatch {
+    song: Option<CoverSong>,
+    /// The picture on screen.
+    shown: Option<u64>,
+    /// The last picture shown for an earlier song, and that song.
+    old: Option<(u64, CoverSong)>,
+    /// Checks left while waiting for this song's picture.
+    tries: u8,
+    polls: u32,
+}
+
+impl CoverWatch {
+    /// Start on another song, or on none. Returns whether the picture on screen can stay.
+    fn song_changed(&mut self, now: Option<&NowPlaying>) -> bool {
+        let before = self.song.take();
+        let was_shown = self.shown.take();
+        if let (Some(picture), Some(song)) = (was_shown, before) {
+            self.old = Some((picture, song));
+        }
+        self.tries = if now.is_some() { COVER_TRIES } else { 0 };
+        let Some(now) = now else { return false };
+        let song = CoverSong { key: now.key(), album: now.album.clone() };
+        if self.old.as_ref().is_some_and(|(_, old)| old.same_cover(&song)) {
+            // Not a leftover: it's this song's too. Another one still replaces it.
+            self.old = None;
+            self.shown = was_shown;
+        }
+        self.song = Some(song);
+        self.shown.is_some()
+    }
+
+    /// Whether to look at the player's picture in this poll.
+    fn due(&mut self) -> bool {
+        self.polls = self.polls.wrapping_add(1);
+        let waiting = self.tries > 0;
+        if waiting {
+            self.tries -= 1;
+        }
+        waiting || (self.song.is_some() && self.polls % COVER_RECHECK == 0)
+    }
+
+    /// Whether to show this picture. The earlier song's is most likely left over,
+    /// so it's only accepted once there are no tries left.
+    fn wants(&self, picture: u64) -> bool {
+        let left_over = self.old.as_ref().is_some_and(|(old, _)| *old == picture);
+        self.shown != Some(picture) && (!left_over || self.tries == 0)
     }
 }
 
@@ -414,28 +447,76 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
 mod tests {
     use super::*;
 
-    #[test]
-    fn previous_songs_cover_is_rejected_while_waiting() {
-        assert_eq!(cover_action(1, None, Some(1), false), CoverAction::Skip);
+    fn song(title: &str, album: &str) -> NowPlaying {
+        NowPlaying {
+            title: title.into(),
+            artist: "Artist".into(),
+            album: album.into(),
+            duration: None,
+            position: Duration::ZERO,
+            sampled_at: Instant::now(),
+            playing: true,
+            can_seek: false,
+        }
+    }
+    /// Polls until `picture` is shown.
+    fn polls_until(covers: &mut CoverWatch, picture: u64) -> u32 {
+        for n in 1..100 {
+            if covers.due() && covers.wants(picture) {
+                covers.shown = Some(picture);
+                return n;
+            }
+        }
+        panic!("never shown");
+    }
+    /// Watching a song from this album, with picture 1 on screen.
+    fn playing(title: &str, album: &str) -> CoverWatch {
+        let mut covers = CoverWatch::default();
+        covers.song_changed(Some(&song(title, album)));
+        assert_eq!(polls_until(&mut covers, 1), 1);
+        covers
     }
 
     #[test]
-    fn previous_songs_cover_is_accepted_on_last_try() {
-        // Same album: the cover really is the same.
-        assert_eq!(cover_action(1, None, Some(1), true), CoverAction::Apply);
+    fn cover_stays_for_the_next_song_on_the_album() {
+        let mut covers = playing("a", "Album");
+        assert!(covers.song_changed(Some(&song("b", "Album"))));
+        assert_eq!(covers.shown, Some(1));
+        // Should it have its own picture after all, that is used.
+        assert_eq!(polls_until(&mut covers, 2), 1);
     }
 
     #[test]
-    fn unchanged_cover_is_skipped() {
-        assert_eq!(cover_action(2, Some(2), None, false), CoverAction::Skip);
-        assert_eq!(cover_action(2, Some(2), Some(1), true), CoverAction::Skip);
+    fn cover_is_back_at_once_when_the_player_drops_out() {
+        let mut covers = playing("a", "");
+        assert!(!covers.song_changed(None));
+        (0..30).for_each(|_| assert!(!covers.due()));
+        covers.song_changed(Some(&song("a", "")));
+        assert_eq!(polls_until(&mut covers, 1), 1);
     }
 
     #[test]
-    fn new_cover_is_applied() {
-        assert_eq!(cover_action(3, None, Some(1), false), CoverAction::Apply);
-        // A late swap after the first cover was shown.
-        assert_eq!(cover_action(3, Some(2), None, false), CoverAction::Apply);
+    fn leftover_cover_is_held_back() {
+        for album in ["", "Other"] {
+            let mut covers = playing("a", album);
+            assert!(!covers.song_changed(Some(&song("b", if album.is_empty() { "" } else { "New" }))));
+            assert!(covers.due() && !covers.wants(1));
+            assert_eq!(polls_until(&mut covers, 2), 1);
+        }
+    }
+
+    #[test]
+    fn songs_that_share_a_picture_get_it_in_the_end() {
+        let mut covers = playing("a", "");
+        covers.song_changed(Some(&song("b", "")));
+        assert_eq!(polls_until(&mut covers, 1), COVER_TRIES as u32);
+    }
+
+    #[test]
+    fn late_cover_replaces_the_first() {
+        let mut covers = playing("a", "");
+        (0..COVER_TRIES).for_each(|_| assert!(!(covers.due() && covers.wants(1))));
+        assert!(polls_until(&mut covers, 2) <= COVER_RECHECK);
     }
 
     #[test]

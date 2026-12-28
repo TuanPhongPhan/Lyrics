@@ -558,7 +558,7 @@ fn names(snap: &Snapshot) -> (&str, &str) {
 }
 
 /// Stands in for a missing cover.
-fn blank_cover(ui: &egui::Ui, rect: egui::Rect, p: &Palette) {
+pub fn blank_cover(ui: &egui::Ui, rect: egui::Rect, p: &Palette) {
     let fill = Color32::from_rgba_unmultiplied(p.ink.r(), p.ink.g(), p.ink.b(), 18);
     ui.painter().rect_filled(rect, 8, fill);
     let font = FontId::proportional(rect.width() * 0.43);

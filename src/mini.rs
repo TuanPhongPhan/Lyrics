@@ -1,5 +1,6 @@
 //! Mini mode: a borderless strip with the current and next line.
 
+use crate::app::blank_cover;
 use crate::karaoke::{self, Clock, Edges, Look};
 use crate::lrc;
 use crate::lyrics_view::shift;
@@ -93,12 +94,15 @@ pub fn show(
     // Text area: right of the cover, leaving room for the expand button.
     let inner = rect.shrink2(Vec2::new(16.0, 14.0));
     let mut text_left = inner.left();
-    if let Some(tex) = cover {
+    if now.is_some() {
         let cover_rect = Rect::from_min_size(
             egui::pos2(inner.left(), inner.center().y - COVER / 2.0),
             Vec2::splat(COVER),
         );
-        cover_image(tex, COVER).paint_at(ui, cover_rect);
+        match cover {
+            Some(tex) => cover_image(tex, COVER).paint_at(ui, cover_rect),
+            None => blank_cover(ui, cover_rect, p),
+        }
         text_left = cover_rect.right() + 12.0;
     }
     let area = Rect::from_x_y_ranges(text_left..=inner.right() - 30.0, inner.y_range());
