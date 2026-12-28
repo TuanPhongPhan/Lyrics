@@ -43,6 +43,8 @@ pub struct Settings {
     pub full_size: [f32; 2],
     /// Full window's outer top-left position, to return to when leaving mini mode.
     pub full_pos: Option<[f32; 2]>,
+    /// The full window was maximized; `full_size` and `full_pos` are from before that.
+    pub maximized: bool,
 }
 
 impl Default for Settings {
@@ -54,6 +56,7 @@ impl Default for Settings {
             mini: false,
             full_size: DEFAULT_SIZE,
             full_pos: None,
+            maximized: false,
         }
     }
 }
@@ -68,6 +71,19 @@ struct Snapshot {
     backdrop: Option<Arc<egui::ColorImage>>,
     cover_version: u64,
     palette: Palette,
+}
+
+impl Settings {
+    /// Up to 1.3.0 a maximized window's size was saved as the normal one. Windows puts
+    /// those just past the screen's corner, at about (-8, -8).
+    fn repair(mut self) -> Self {
+        if self.full_pos.is_some_and(|pos| pos.iter().all(|v| (-12.0..0.0).contains(v))) {
+            self.full_size = DEFAULT_SIZE;
+            self.full_pos = None;
+            self.maximized = true;
+        }
+        self
+    }
 }
 
 pub struct LyricsApp {
@@ -115,7 +131,7 @@ impl LyricsApp {
         Self {
             state,
             commands,
-            settings,
+            settings: settings.repair(),
             applied_mini: None,
             palette_from: dusk,
             palette_to: dusk,
@@ -206,6 +222,10 @@ impl LyricsApp {
         }
         self.settings.mini = mini;
         self.applied_mini = Some(mini);
+        if mini {
+            // First, as this brings back the size from before it was maximized.
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+        }
         ctx.send_viewport_cmd(ViewportCommand::Decorations(!mini));
         let size = if mini { mini::SIZE } else { Vec2::from(self.settings.full_size) };
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
@@ -218,6 +238,10 @@ impl LyricsApp {
         };
         if let Some(pos) = pos {
             ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
+        }
+        if !mini && self.settings.maximized {
+            // Last, so restoring it later gives the size and position above.
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
         }
         self.apply_level(ctx);
     }
@@ -327,8 +351,12 @@ impl eframe::App for LyricsApp {
             // Track the full window's size and position so leaving mini mode
             // (or the next launch) puts it back.
             if self.applied_mini == Some(false) {
-                let (inner, outer) = ctx.input(|i| (i.viewport().inner_rect, i.viewport().outer_rect));
-                if let Some(r) = inner {
+                let (inner, outer, maximized) = ctx.input(|i| {
+                    let v = i.viewport();
+                    (v.inner_rect, v.outer_rect, v.maximized.unwrap_or(false))
+                });
+                self.settings.maximized = maximized;
+                if let Some(r) = inner.filter(|_| !maximized) {
                     // Skip the frames where the window is still mini-sized.
                     if r.width() > mini::SIZE.x || r.height() > mini::SIZE.y {
                         self.settings.full_size = [r.width(), r.height()];
@@ -687,6 +715,18 @@ fn fmt(d: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repairs_the_saved_size_of_a_maximized_window() {
+        let saved = |x: f32, y: f32| {
+            let s = Settings { full_size: [2560.0, 1369.0], full_pos: Some([x, y]), ..Default::default() }.repair();
+            (s.full_size, s.full_pos, s.maximized)
+        };
+        assert_eq!(saved(-8.0, -8.0), (DEFAULT_SIZE, None, true));
+        for (x, y) in [(52.0, 52.0), (-8.0, 40.0), (-1900.0, -8.0)] {
+            assert_eq!(saved(x, y), ([2560.0, 1369.0], Some([x, y]), false));
+        }
+    }
 
     #[test]
     fn wide_needs_room() {
